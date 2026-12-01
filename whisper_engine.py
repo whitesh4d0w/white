@@ -45,7 +45,9 @@ def transcribe_and_make_subtitles(
     audio_path: str,
     ass_path: str,
     max_words_per_chunk: int = 3,
-    header_title: str = "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | SECRET DETAILS"
+    header_title: str = "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | SECRET DETAILS",
+    hook_text: str = "",
+    show_cta: bool = False,
 ) -> float:
     """
     Transcribes audio using faster-whisper and generates TOP-TIER kinetic karaoke ASS subtitles.
@@ -82,6 +84,7 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{FONT_NAME},72,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,7,3,2,40,40,680,1
 Style: Header,{FONT_NAME},42,&H00FFFFFF,&H000000FF,&H00000000,&HA0000000,-1,0,0,0,100,100,0,0,1,5,3,8,40,40,130,1
+Style: Hook,{FONT_NAME},118,&H00FFFFFF,&H000000FF,&H00000000,&HA0000000,-1,0,0,0,100,100,0,0,1,9,4,5,60,60,0,1
 Style: CTA,{FONT_NAME},52,&H00FFFFFF,&H000000FF,&H00000000,&HA0000000,-1,0,0,0,100,100,0,0,1,6,3,2,40,40,470,1
 
 [Events]
@@ -96,6 +99,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         dialogue_lines.append(
             f"Dialogue: 2,0:00:00.00,{h_end},Header,,0,0,0,,{{\\fad(250,400)}}{header_title}"
         )
+
+    # 1b. Big scroll-stopping hook text for the first ~1.8s (centre of the frame, pop-in)
+    if hook_text:
+        hook_clean = hook_text.replace("{", "").replace("}", "").replace("\\", "").strip().upper()
+        if hook_clean:
+            hook_end = format_ass_time(min(1.8, max(0.8, total_duration)))
+            dialogue_lines.append(
+                f"Dialogue: 3,0:00:00.00,{hook_end},Hook,,0,0,0,,"
+                f"{{\\fscx70\\fscy70\\t(0,120,\\fscx108\\fscy108)\\t(120,220,\\fscx100\\fscy100)\\fad(0,150)}}"
+                f"{{\\c&H0000F5FF&}}{hook_clean}"
+            )
 
     # 2. Chunk words cleanly by punctuation, natural speech pauses (>= 0.25s), and max length
     chunks = []
@@ -150,7 +164,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             dialogue_lines.append(f"Dialogue: 0,{st_str},{et_str},Default,,0,0,0,,{line_text}")
 
     # 4. Closing CTA badge on last 3.2 seconds
-    if total_duration > 3.0:
+    # Off by default: an end-screen CTA makes viewers swipe before the loop restarts.
+    if show_cta and total_duration > 3.0:
         cta_start = max(0.0, total_duration - 3.2)
         cta_end = total_duration + 0.3
         start_str = format_ass_time(cta_start)

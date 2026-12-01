@@ -71,14 +71,27 @@ def upload_short(video_path: str, title: str, description: str = None, privacy: 
     full_desc = (
         f"{teaser}\n\n"
         "🔔 Subscribe for daily GTA 6 leaks, secrets, and gameplay details!\n"
-        "👍 Drop a LIKE if you are hyped for GTA 6!\n\n"
-        f"#GTA6 #GrandTheftAuto #Gaming #RockstarGames{cat_hashtag} #Shorts"
+        f"#GTA6 #GrandTheftAuto #Gaming #RockstarGames{cat_hashtag} #Shorts\n\n"
+        # Required by the CC BY 4.0 licence of the background track used by auto_bot.py
+        'Music: "Newer Wave" Kevin MacLeod (incompetech.com)\n'
+        "Licensed under Creative Commons: By Attribution 4.0 License\n"
+        "http://creativecommons.org/licenses/by/4.0/"
     )
 
     status_dict = {"selfDeclaredMadeForKids": False}
-    if schedule:
+    publish_at = parse_schedule_time(schedule) if schedule else None
+    if publish_at:
+        hours_ahead = (datetime.strptime(publish_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                       - datetime.now(timezone.utc)).total_seconds() / 3600.0
+        if hours_ahead > 12:
+            # The render overran the slot (e.g. 19:00 already passed) -> parse_schedule_time rolled it to
+            # tomorrow, where it would collide with tomorrow's video. Publish now instead.
+            print(f"⚠️ Slot {schedule} uz probehl (dalsi termin za {hours_ahead:.1f} h) - publikuji ihned.")
+            publish_at = None
+            privacy = "public"
+    if publish_at:
         status_dict["privacyStatus"] = "private"
-        status_dict["publishAt"] = parse_schedule_time(schedule)
+        status_dict["publishAt"] = publish_at
         print(f"Planuji zverejneni videa na: {schedule} Europe/Prague ({status_dict['publishAt']})...")
     else:
         status_dict["privacyStatus"] = privacy

@@ -541,42 +541,54 @@ def _build_vision_prompt(
 
     return f"""You are an elite viral GTA 6 YouTube Shorts Director & Scriptwriter watching {n_candidates} candidate gameplay clips ({plan[-1]['raw_end']:.2f}s total).
 
+CONTEXT: Grand Theft Auto VI is OUT NOW (released November 19, 2026). Viewers are PLAYING the game.
+Never call anything a "leak", never say "when GTA 6 drops", never claim patents, insiders or unconfirmed facts.
+Only state things that are clearly visible in the clips or are well-known confirmed features. If unsure, describe what is on screen.
+
 CANDIDATE CLIP WINDOWS (WATCH EVERY CLIP):
 {windows_desc}
 
 MODE: {mode.upper()} | COHESIVE THEME: {category.upper()}
 {mode_guidance}
 
-PROVEN VIRAL TITLE FORMULAS (use ONE of these patterns):
-- "GTA 6's New [Core System] Changes Everything!" (BEST performer — use for broad gameplay systems like heists, weapons, driving, AI)
-- "[Vice City / GTA 6]'s [Feature] Is Next Level!" (second-best pattern)
-- "GTA 6 [Broad Topic] [Strong Verb]" (e.g., "GTA 6 Physics Rewrite The Rules")
+THIS CHANNEL'S REAL RESULTS (learn from them):
+- WINNERS (650-1500 views): "GTA 6's New Heist Mechanics Change Everything!", "Vice City's Living World Is Next Level!",
+  "GTA 6's New Weapon Wheel Changes Everything!", "GTA 6 Car Physics Are Insane!" -> one BROAD core system, short and clear.
+- LOSERS (0-10 views): micro-details ("Ankle Monitor", "Beach NPC Density", "Ray-Tracing", "Night Lighting") and fear-bait
+  ("Will Terrify You!", "Pure Nightmare Fuel", "Breaks Every Rule!", "Will Blow Your Mind!", "Is Unhinged!").
 
 TITLE RULES:
-- Focus on BROAD CORE GAMEPLAY PILLARS: heist mechanics, weapon systems, driving/car physics, open-world living systems, police AI overhauls, weather/ocean simulation.
-- NEVER use micro-detail topics (ankle monitors, specific NPC behavior, single lighting effects, beach density). These get 0-3 views.
-- NEVER use hyperbolic fear clickbait endings like "Breaks Every Rule!", "Pure Nightmare Fuel", "Will Terrify You!", "Will Blow Your Mind!", "Is Unhinged!". These consistently get 0 views.
-- NEVER duplicate or closely resemble any of these recent titles: [{past_str}].
-- Title must be <= 55 characters.
+- One BROAD core gameplay pillar: heists, weapons, driving/car physics, police/wanted system, the open world, money, wildlife/Everglades.
+- Vary the wording. Allowed patterns: "GTA 6's [System] Changes Everything!", "[Vice City / GTA 6]'s [Feature] Is Next Level!",
+  "GTA 6 [System] Are Insane!", "Nobody Noticed This GTA 6 [System] Detail", "Do This Before Your First GTA 6 [Activity]".
+- Must NOT repeat or closely resemble any recent title: [{past_str}].
+- <= 55 characters. No hashtags in the title.
 
 CRITICAL DIRECTOR & SCRIPTWRITER RULES:
-1. STRICT COHESION & OUTLIER REJECTION: You MUST reject any candidate clip that does not visually belong to the EXACT SAME micro-theme/setting as your chosen story. Only keep clips that genuinely look like they belong in the same cohesive video.
-2. UNIFIED STORY, NOT RANDOM CAPTIONS: Find ONE compelling viral topic, hook, and continuous story arc (Hook -> Escalation -> Climax/Payoff) that connects the chosen clips. NEVER write disconnected "First we see X... Next we see Y..." descriptions. Every beat must flow naturally!
-3. CLIP SELECTION & REORDERING: Pick and reorder ONLY the {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices", dropping all unrelated outliers and putting the strongest scroll-stopping visual hook FIRST.
-4. STRICT PACING (NO CLIP LOOPING): Each segment's "narration" MUST be strictly **6-10 words max** (approx. 2.2-3.8 seconds spoken) so it fits inside a single clip without repeating or looping. Punchy, fast, high-retention phrasing only!
-5. Output "segments" with "index" 0 through len(selected_indices) - 1, matching "selected_indices" 1:1 in order:
-   - "visual_summary": 1 concise factual sentence describing what literally happens in that chosen clip.
-   - "narration": 6-10 words max of continuous voiceover directly tied to that clip's visuals.
-     * Beat 0 MUST use a contrarian/FOMO or visual-directive hook (e.g., "Rockstar just killed the classic weapon wheel..." or "Watch this clip very closely because..."). These hooks outperform generic "You missed this!" hooks by 3-10x.
-     * Middle beats MUST escalate the same topic using crisp transitions tied to each clip's visuals.
-     * Final beat MUST deliver the payoff/climax AND end with a classic spoken Like & Subscribe CTA (e.g. "Hit like and subscribe for daily GTA 6!") within 7-10 words total.
-6. "description" must be 1-2 engaging teaser sentences + a discussion question for comments (NO hashtags, NO repeating the script). Example: "Will you be planning heavy heists with a partner when GTA 6 drops?"
-7. "category" must be one of: "cars", "police", "water", "heist", "city".
-8. No stage directions, no timestamps in narration, no brackets, no markdown, no hashtags in narration.
+1. STRICT COHESION: reject any candidate clip that does not visually belong to the same setting/theme as your story.
+2. ONE UNIFIED STORY (Hook -> Escalation -> Payoff). Never "First we see X... next we see Y...".
+3. CLIP SELECTION & REORDERING: pick and reorder ONLY {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices".
+   The FIRST clip must be the most visually striking, action-in-progress shot (movement, explosion, chase, crash) - never a slow establishing shot.
+4. STRICT PACING: each "narration" is 5-9 words (one clip, no looping). Punchy, spoken English, no filler words.
+5. BEAT 0 (the hook, spoken in the first 2 seconds) must be specific and concrete. Use ONE hook type:
+   - Warning: "Stop doing this in GTA 6 police chases..."
+   - Number/result first: "This heist paid out triple because of one choice..."
+   - Contrarian: "GTA 6 quietly killed the old weapon wheel..."
+   - Visual directive: "Watch the tires on this car very closely..."
+6. MIDDLE BEATS escalate the same topic, each tied to what is on screen in that clip.
+7. FINAL BEAT: deliver the payoff, then a line that flows naturally back into beat 0 so the Short loops seamlessly
+   (e.g. ending "...and that is exactly why" when the hook starts "Rockstar changed the wanted system").
+   Do NOT say "like", "subscribe", "comment" or "follow" anywhere in the narration.
+8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds. It must add curiosity, not repeat the title
+   (e.g. "COPS PIT YOU NOW", "FREE SUPERCAR?", "DON'T SKIP THIS").
+9. "description": 1-2 teaser sentences + a discussion question (no hashtags, do not repeat the script).
+10. "category" must be one of: "cars", "police", "water", "heist", "city".
+11. No stage directions, timestamps, brackets, markdown, emojis or hashtags in narration.
 
 Return ONLY valid JSON:
 {{
   "title": "Catchy title <= 55 chars",
+  "hook_text": "2-4 WORDS",
   "description": "1-2 sentence teaser + comment question",
   "category": "{category}",
   "selected_indices": [0, 1, 2],
@@ -584,7 +596,7 @@ Return ONLY valid JSON:
     {{"index": 0, "visual_summary": "...", "narration": "..."}},
     ...
   ]
-}}"
+}}"""
 
 
 def _clean_narration_text(text: str) -> str:
@@ -715,12 +727,15 @@ def _parse_and_validate_vision_json(
         cat = fallback_category if fallback_category in VALID_CATEGORIES else "city"
 
     title = _clamp_title(str(data.get("title", "")), max_len=55)
+    hook_text = re.sub(r"[^A-Za-z0-9 ?!'$%&-]", "", str(data.get("hook_text", "")).strip()).upper()
+    hook_text = " ".join(hook_text.split()[:4])
     description = re.sub(r"\s+", " ", str(data.get("description", "")).strip())
     if not description:
         description = "Look closely at every GTA 6 detail in this clip! What caught your eye first?"
 
     return {
         "title": title,
+        "hook_text": hook_text,
         "description": description,
         "category": cat,
         "selected_indices": selected_indices,
@@ -1058,6 +1073,39 @@ def _normalize_audio_to_frame_aligned_wav(raw_audio_path: str, wav_out_path: str
     return total_samples / float(SAMPLE_RATE)
 
 
+def _trim_edge_silence(wav_path: str, keep_sec: float = 0.04) -> float:
+    """
+    Remove leading/trailing silence that TTS engines add to every segment.
+    Each Short has 8-10 segments, so untrimmed padding adds 2-4s of dead air at the cuts.
+    Keeps `keep_sec` of breathing room on each side and re-pads to frame alignment.
+    """
+    tmp_path = f"{wav_path}.trim.wav"
+    trim_filter = (
+        f"silenceremove=start_periods=1:start_threshold=-45dB:start_silence={keep_sec},"
+        "areverse,"
+        f"silenceremove=start_periods=1:start_threshold=-45dB:start_silence={keep_sec},"
+        "areverse"
+    )
+    try:
+        res = subprocess.run(
+            [FFMPEG_BIN, "-y", "-nostdin", "-i", wav_path, "-af", trim_filter,
+             "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", tmp_path],
+            capture_output=True, text=True, timeout=30,
+        )
+        # Only accept the trimmed result if something meaningful is left (guards against over-trimming)
+        if res.returncode == 0 and os.path.isfile(tmp_path) and probe_media_duration(tmp_path) >= 0.4:
+            return _normalize_audio_to_frame_aligned_wav(tmp_path, wav_path)
+    except Exception:
+        pass
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return probe_media_duration(wav_path)
+
+
 def synthesize_segment_audio(
     client: genai.Client | None,
     text: str,
@@ -1122,7 +1170,8 @@ def synthesize_segment_audio(
         _synthesize_edge_tts(text, raw_out_path)
 
     try:
-        return _normalize_audio_to_frame_aligned_wav(raw_out_path, wav_out_path)
+        _normalize_audio_to_frame_aligned_wav(raw_out_path, wav_out_path)
+        return _trim_edge_silence(wav_out_path)
     finally:
         if os.path.exists(raw_out_path):
             try:
@@ -1446,6 +1495,7 @@ def create_narrated_video_sequence(
 
     return {
         "title": vision_data["title"],
+        "hook_text": vision_data.get("hook_text", ""),
         "description": vision_data["description"],
         "category": vision_data["category"],
         "mode": effective_mode,

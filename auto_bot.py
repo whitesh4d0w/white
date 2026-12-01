@@ -569,7 +569,7 @@ HOOK STYLE (sentence 1): Use a contrarian/FOMO hook (e.g., "Rockstar just killed
 STRICT RULES:
 1. Do NOT cover or repeat any of these past topics: [{past_str}].
 2. Length: exactly 90-115 words (approx 35-45 seconds speaking time).
-3. Structure: 1 contrarian/FOMO or visual-directive hook, 2-3 fascinating gameplay/technical facts with deep detail, and 1 closing question smoothly combined with a quick CTA (e.g., 'Drop a like, subscribe for daily leaks, and tell me: [question]').
+3. Structure: 1 contrarian/FOMO or visual-directive hook, 2-3 fascinating gameplay/technical facts with deep detail, and 1 closing question smoothly combined with a quick CTA (e.g., 'Drop a like, subscribe for daily GTA 6 tips, and tell me: [question]').
 4. Category key in JSON must be '{category}'.
 5. No hashtags, no stage directions.
 
@@ -578,7 +578,7 @@ Output ONLY valid JSON with keys:
   "title": "Viral title under 55 chars (use proven formula above!)",
   "category": "{category}",
   "script": "A 90-115 word engaging script...",
-  "description": "1-2 sentence teaser with a discussion question. Example: 'Will you be planning heavy heists with a partner when GTA 6 drops?'. DO NOT repeat the script!"
+  "description": "1-2 sentence teaser with a discussion question. Example: 'Will you be planning heavy heists with a partner in GTA 6?'. DO NOT repeat the script!"
 }}"""
 
     models = get_available_text_models(client)
@@ -1004,19 +1004,25 @@ def render_narrated_final_video(
         else:
             v_filter = f"[0:v]{sub_filter}[vout]"
 
+        # amix normalize=0: by default amix divides every input by the input count, which made the
+        # voice ~3x quieter. Music is side-chain ducked under the voice, then the whole mix is
+        # loudness-normalised to -14 LUFS (what Shorts/TikTok play back at).
         if bg_music and os.path.exists(bg_music):
             inputs.extend(["-stream_loop", "-1", "-i", bg_music])
             a_filter = (
-                "[3:a]volume=0.07[bg];"
-                "[1:a]volume=1.0[voice];"
-                "[2:a]volume=0.85[sfx];"
-                "[voice][bg][sfx]amix=inputs=3:duration=first:dropout_transition=2[aout]"
+                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0,asplit=2[voice][vkey];"
+                "[3:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.20[bgraw];"
+                "[bgraw][vkey]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=350[bg];"
+                "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.6[sfx];"
+                "[voice][bg][sfx]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
+                "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
             )
         else:
             a_filter = (
-                "[1:a]volume=1.0[voice];"
-                "[2:a]volume=0.85[sfx];"
-                "[voice][sfx]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=1.0[voice];"
+                "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.6[sfx];"
+                "[voice][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
             )
 
         filter_complex = f"{v_filter};{a_filter}"
@@ -1212,7 +1218,9 @@ def _run_cycle_locked(
         temp_artifacts.append(ass_path)
         print("[3/4] Generuji Whisper ASS karaoke titulky a finální video s hudbou a SFX...")
         header_title = _build_header_title(category)
-        whisper_dur = transcribe_and_make_subtitles(audio_path, ass_path, header_title=header_title)
+        whisper_dur = transcribe_and_make_subtitles(
+            audio_path, ass_path, header_title=header_title, hook_text=narrated.get("hook_text", "")
+        )
         if total_dur <= 0.0:
             total_dur = whisper_dur
 
