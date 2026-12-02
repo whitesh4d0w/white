@@ -8,8 +8,9 @@ Pipeline:
        --mode full      download the whole video once (video only, <=1080p) and cut locally  [default]
        --mode sections  download only short sections with yt-dlp (no big file on disk)
   3. FREE local filter (ffmpeg, no AI): drop cinematic cutscenes (letterbox bars) and black/blank frames.
-  4. CHEAP batch tagging: up to --batch frames per Gemini request on a cheap model
-     (flash-lite / hydrogen first). One request instead of one per clip.
+  4. CHEAP batch tagging (clip_index.tag_frames): up to --batch frames per Gemini request on a cheap model
+     (flash-lite / hydrogen first). Each clip also gets a description + keywords in clip_index.json,
+     so the bot can later find footage that matches the topic.
   5. Crop the accepted candidates to 9:16 (no audio) into downloads/broll/.
 
 Usage (same as before, new options are optional):
@@ -31,30 +32,9 @@ for d in [DOWNLOADS_DIR, BROLL_DIR, TEMP_DIR]:
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
-CATEGORIES = ["water", "police", "cars", "heist", "city"]
-
-# Frame tagging is an easy task: cheapest models first, strong ones only as a fallback.
-# (Script writing in video_narrator.py keeps the best-first order.)
-TAG_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
-]
+from clip_index import TagStats, tag_frames, update_index
 
 MIN_FREE_GB_FOR_FULL = 12.0
-
-TAG_PROMPT = """You get {n} GTA 6 frames, numbered 0..{last}. Classify EACH frame into EXACTLY ONE category:
-- 'cutscene': cinematic story scene (letterbox bars, no HUD/minimap, dialogue close-up, scripted camera),
-  also pause menus, map screens, phone screens, loading screens, black or blurry frames
-- 'water': ocean, boats, swamps, beach, flood, jet skis
-- 'police': police cruisers, sirens, helicopters, cop pursuits
-- 'cars': driving, drifting, car customization, motorbikes, supercars
-- 'heist': gunfights, weapons, aiming, robberies, store stick-ups, explosions
-- 'city': streets, pedestrians, skyscrapers, clubs, malls, motels
-
-Return ONLY valid JSON: {{"results": [{{"i": 0, "category": "..."}}, ...]}} with exactly {n} entries."""
-
 
 # --------------------------------------------------------------------------- helpers
 
@@ -123,62 +103,6 @@ def crop_to_broll(src: str, at: float, duration: float, out: Path) -> bool:
                 "-vf", "crop=w=ih*(9/16):h=ih:x=(iw-ow)/2:y=0,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)], timeout=300)
     return res.returncode == 0 and out.exists() and out.stat().st_size > 50000
-
-
-# --------------------------------------------------------------------------- Gemini batch tagging
-
-class TagStats:
-    requests = 0
-
-
-def tag_batch(client, frames: list[Path]) -> list[str] | None:
-    """One Gemini request for many frames. Returns a category/'skip' per frame, or None if no model answered."""
-    from google.genai import types
-    try:
-        from video_narrator import is_model_unavailable_for_key
-    except Exception:
-        is_model_unavailable_for_key = lambda e: ("404" in e or "403" in e or "limit: 0" in e.lower())
-
-    contents = [TAG_PROMPT.format(n=len(frames), last=len(frames) - 1)]
-    for idx, fp in enumerate(frames):
-        contents.append(f"Frame {idx}:")
-        contents.append(types.Part.from_bytes(data=fp.read_bytes(), mime_type="image/jpeg"))
-
-    for model_name in TAG_MODELS:
-        for attempt in (1, 2):
-            try:
-                TagStats.requests += 1
-                res = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.1,
-                        http_options=types.HttpOptions(timeout=90000),
-                    ),
-                )
-                data = json.loads((res.text or "").strip())
-                items = data.get("results", data) if isinstance(data, dict) else data
-                out = ["skip"] * len(frames)
-                got = 0
-                for it in items:
-                    i = int(it.get("i", -1))
-                    cat = str(it.get("category", "")).lower().strip()
-                    if 0 <= i < len(frames):
-                        out[i] = "skip" if cat == "cutscene" else (cat if cat in CATEGORIES else "skip")
-                        got += 1
-                if got < max(1, int(len(frames) * 0.8)):
-                    raise ValueError(f"model vratil jen {got}/{len(frames)} vysledku")
-                print(f"    🧠 {len(frames)} snimku otagovano 1 requestem ({model_name})")
-                return out
-            except Exception as e:
-                msg = str(e)
-                if is_model_unavailable_for_key(msg):
-                    print(f"    -> {model_name} neni pro klic dostupny ({msg[:80]}), zkousim dalsi.")
-                    break
-                print(f"    ⚠️ {model_name} pokus {attempt}: {msg[:140]}")
-                time.sleep(3 * attempt)
-    return None
 
 
 # --------------------------------------------------------------------------- main pipeline
@@ -293,15 +217,16 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
         while pos < len(kept) and len(accepted) < num_clips:
             chunk = kept[pos:pos + batch]
             pos += batch
-            cats = tag_batch(client, [c["frame"] for c in chunk])
-            if cats is None:
+            infos = tag_frames(client, [c["frame"] for c in chunk])
+            if infos is None:
                 print("❌ Zadny Gemini model neodpovedel - koncim, nic neukladam neotagovane.")
                 break
-            for c, cat in zip(chunk, cats):
-                if cat == "skip":
+            for c, info in zip(chunk, infos):
+                if info["category"] == "skip":
                     stats["ai_cutscene"] += 1
                 else:
-                    c["cat"] = cat
+                    c["cat"] = info["category"]
+                    c["info"] = info
                     accepted.append(c)
         if len(accepted) > num_clips:
             stride = len(accepted) / num_clips
@@ -309,11 +234,15 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
 
         # ---- 4) crop to 9:16 into the library
         print(f"\n[strih] ukladam {len(accepted)} klipu do B-rollu...")
+        index_entries = {}
         for c in accepted:
             out_name = f"{c['cat']}_{source_id}_{ts_now}_{c['i']:04d}.mp4"
             if crop_to_broll(c["src"], c["t"], clip_duration, BROLL_DIR / out_name):
                 saved.append(out_name)
-                print(f"    ✅ {out_name}")
+                index_entries[out_name] = {**c["info"], "source": source_id, "tagged_at": int(time.time())}
+                print(f"    ✅ {out_name}  ({c['info'].get('desc', '')})")
+        if index_entries:
+            update_index(index_entries, BROLL_DIR)
     finally:
         shutil.rmtree(work, ignore_errors=True)
         if full_src and full_src.exists() and not keep_source:

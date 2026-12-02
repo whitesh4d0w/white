@@ -366,9 +366,13 @@ def load_history():
         except Exception: pass
     return []
 
-def save_to_history(title, script, category: str = None, used_clips: list = None, mode: str = None):
+def save_to_history(title, script, category: str = None, used_clips: list = None, mode: str = None, **extra):
+    """extra: video_id, topic, angle, topic_source, hook_text, hook_line, duration (used by analytics_engine)."""
     hist = load_history()
     entry = {"time": int(time.time()), "title": title, "script": script[:80]}
+    for k, val in extra.items():
+        if val not in (None, "", []):
+            entry[k] = val
     if category:
         entry["category"] = category
     if used_clips:
@@ -377,7 +381,7 @@ def save_to_history(title, script, category: str = None, used_clips: list = None
         entry["mode"] = mode
     hist.append(entry)
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f: json.dump(hist[-50:], f, indent=2)
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f: json.dump(hist[-300:], f, indent=2)
     except Exception: pass
 
 def get_offline_news_topic(history_titles):
@@ -1169,6 +1173,33 @@ def _run_cycle_locked(
     category = "city"
     chosen_mode = mode
     used_clips = []
+    total_dur = 0.0
+    hook_text = ""
+    hook_line = ""
+
+    # 0. Learn from the channel's results + choose WHAT this Short is about (trend or evergreen topic)
+    learning = None
+    topic = None
+    try:
+        from analytics_engine import load_learning
+        learning = load_learning(history)
+        if learning:
+            print(f"📈 Učení z {learning['n_videos']} videí | váhy kategorií: {learning['category_weights']}")
+    except Exception as e:
+        print(f"⚠️ Analytics přeskočeno: {e}")
+    try:
+        from google import genai as _genai
+        from trend_engine import choose_topic, load_trends
+        from video_narrator import _load_api_key, discover_broll_clips
+        _tclient = _genai.Client(api_key=_load_api_key(api_key=key, broll_dir=BROLL_DIR))
+        clip_counts = {}
+        for _c in discover_broll_clips(BROLL_DIR):
+            clip_counts[_c["category"]] = clip_counts.get(_c["category"], 0) + 1
+        topic = choose_topic(history, clip_counts, trends=load_trends(_tclient), learning=learning)
+        if topic:
+            print(f"🎯 Téma: [{topic['source']} | {topic['category']} | {topic['angle']}] {topic['topic']}")
+    except Exception as e:
+        print(f"⚠️ Výběr tématu selhal ({e}), téma se určí z klipů jako dřív.")
 
     temp_artifacts = []
     try:
@@ -1180,7 +1211,11 @@ def _run_cycle_locked(
             history=history,
             voice="Orion",
             api_key=key,
+            topic=topic,
+            learning_text=(learning or {}).get("text"),
         )
+        hook_text = narrated.get("hook_text", "")
+        hook_line = narrated.get("hook_line", "")
 
         title = narrated.get("title", title)
         category = narrated.get("category", category)
@@ -1248,7 +1283,13 @@ def _run_cycle_locked(
         print("\n[4/5] Nahrávám na YouTube (100% bezpečné pro monetizaci)...")
         vid_url = upload_short(out_path, title=title, description=description, privacy=privacy, schedule=schedule, delete_after=False, category=category)
         if vid_url:
-            save_to_history(title, script, category=category, used_clips=used_clips, mode=chosen_mode)
+            save_to_history(
+                title, script, category=category, used_clips=used_clips, mode=chosen_mode,
+                video_id=str(vid_url).rstrip("/").rsplit("/", 1)[-1],
+                topic=(topic or {}).get("topic"), angle=(topic or {}).get("angle"),
+                topic_source=(topic or {}).get("source"), hook_text=hook_text, hook_line=hook_line,
+                duration=round(float(total_dur or 0.0), 1),
+            )
             print(f"-> Téma '{title}' úspěšně uloženo do historie kanálu.")
 
         # 5. Cross-post na TikTok přes Buffer (pokud je nastaven klíč)

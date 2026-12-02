@@ -48,3 +48,7 @@ env/
 Thumbs.db
 .idea/
 .vscode/
+
+# Runtime data bota (statistiky kanalu, cache trendu)
+performance.json
+trends.json

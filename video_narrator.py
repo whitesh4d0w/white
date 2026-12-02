@@ -57,6 +57,12 @@ try:
 except ImportError:
     _semantic_classify_clip = None
 
+try:
+    from clip_index import load_index as _load_clip_index, relevance as _clip_relevance
+except ImportError:  # clip index is optional
+    _load_clip_index = lambda broll_dir: {}
+    _clip_relevance = lambda clip, keywords: 0
+
 
 FFMPEG_BIN = CONFIG_FFMPEG_PATH
 TARGET_WIDTH = CONFIG_TARGET_WIDTH
@@ -293,6 +299,7 @@ def discover_broll_clips(broll_dir: str, probe_all: bool = False) -> list[dict[s
         raise VideoNarratorError(f"B-roll directory does not exist: {broll_dir}")
 
     clips: list[dict[str, Any]] = []
+    clip_index = _load_clip_index(broll_dir) or {}
     for entry in sorted(Path(broll_dir).glob("*.mp4")):
         if not entry.is_file():
             continue
@@ -306,11 +313,17 @@ def discover_broll_clips(broll_dir: str, probe_all: bool = False) -> list[dict[s
         if dur < 0.8:
             continue
 
+        info = clip_index.get(entry.name) or {}
+        if info.get("category") == "skip":
+            continue  # cutscene / menu / black frame according to the index
+        idx_cat = info.get("category")
         clips.append({
             "clip_path": str(entry),
             "clip_name": entry.name,
-            "category": _classify_clip(entry.name),
+            "category": idx_cat if idx_cat in VALID_CATEGORIES else _classify_clip(entry.name),
             "src_dur": dur,
+            "desc": info.get("desc", ""),
+            "keywords": info.get("keywords", []) or [],
         })
 
     if not clips:
@@ -319,20 +332,25 @@ def discover_broll_clips(broll_dir: str, probe_all: bool = False) -> list[dict[s
     return clips
 
 
-def _order_by_freshness(pool: list[dict[str, Any]], clip_recency: dict[str, int]) -> list[dict[str, Any]]:
-    """Order clips so never-seen clips come first (shuffled), then oldest-used clips."""
+def _order_by_freshness(
+    pool: list[dict[str, Any]],
+    clip_recency: dict[str, int],
+    keywords: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Order clips: most relevant to the topic first (if keywords), then never-seen, then oldest-used."""
     shuffled = list(pool)
     random.shuffle(shuffled)
-    return sorted(shuffled, key=lambda c: clip_recency.get(c["clip_name"], 0))
+    return sorted(shuffled, key=lambda c: (-_clip_relevance(c, keywords), clip_recency.get(c["clip_name"], 0)))
 
 
 def select_clip_sequence(
     clips: list[dict[str, Any]],
     mode: str = "auto",
     category: str | None = None,
-    target_clips: int = 12,
+    target_clips: int = 10,
     history: list[dict] | None = None,
     candidate_clips: int | None = None,
+    keywords: list[str] | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """
     Select a cohesive sequence of clips for raw montage assembly.
@@ -392,8 +410,8 @@ def select_clip_sequence(
         effective_mode = mode
 
     cat_pool = by_cat.get(selected_category) or clips
-    ordered_cat = _order_by_freshness(cat_pool, clip_recency)
-    ordered_all = _order_by_freshness(clips, clip_recency)
+    ordered_cat = _order_by_freshness(cat_pool, clip_recency, keywords)
+    ordered_all = _order_by_freshness(clips, clip_recency, keywords)
 
     # Keep the Short visually unified in `selected_category`:
     # 1) Unseen clips in the chosen category
@@ -405,6 +423,14 @@ def select_clip_sequence(
         if c["clip_name"] not in seen_names:
             seen_names.add(c["clip_name"])
             unique_pool.append(c)
+    if keywords:
+        # Strong topic matches from other categories are worth more than weak same-category filler.
+        strong = [c for c in ordered_all if c["clip_name"] not in seen_names and _clip_relevance(c, keywords) >= 2]
+        weak_tail = [c for c in unique_pool if _clip_relevance(c, keywords) == 0]
+        head = [c for c in unique_pool if _clip_relevance(c, keywords) > 0]
+        for c in strong:
+            seen_names.add(c["clip_name"])
+        unique_pool = sorted(head + strong, key=lambda c: -_clip_relevance(c, keywords)) + weak_tail
     if len(unique_pool) < count:
         for c in ordered_all:
             if c["clip_name"] not in seen_names:
@@ -552,16 +578,19 @@ def _build_vision_prompt(
     mode: str,
     category: str,
     recent_titles: list[str],
-    target_clips: int = 12,
+    target_clips: int = 10,
+    topic: dict[str, Any] | None = None,
+    learning_text: str | None = None,
 ) -> str:
     """Build the Viral Shorts Director Watch-Then-Narrate prompt."""
     windows_desc = "\n".join(
         f"- Candidate Clip {item['index']}: {item['raw_start']:.2f}s to {item['raw_end']:.2f}s"
+        + (f"  (auto-tag hint: {item['desc']})" if item.get("desc") else "")
         for item in plan
     )
     past_str = ", ".join(f'"{t}"' for t in recent_titles[-12:]) if recent_titles else "None"
     n_candidates = len(plan)
-    min_sel = min(10, n_candidates)
+    min_sel = min(8, n_candidates)
     max_sel = min(target_clips, n_candidates)
 
     mode_guidance = (
@@ -569,6 +598,33 @@ def _build_vision_prompt(
         if mode == "breakdown"
         else "FAST-PACED VIRAL STORY ARC: Weave the clips into ONE unified GTA 6 topic with a clear Hook -> Escalation -> Climax/Payoff."
     )
+
+    results_block = learning_text or (
+        "THIS CHANNEL'S REAL RESULTS (learn from them):\n"
+        "- BEST: \"GTA 6's New Weapon Wheel Changes Everything!\" (77% stayed to watch, hook about losing GTA 5's infinite\n"
+        "  pocket rockets), \"Do This Before Your First GTA 6 Heist\", \"GTA 6's New Heist Mechanics Change Everything!\".\n"
+        "  -> concrete change vs GTA 5, practical advice, one broad gameplay pillar.\n"
+        "- WORST (0 views): micro-details (\"Ankle Monitor\", \"Ray-Tracing\", \"Beach NPC Density\"), fear-bait\n"
+        "  (\"Will Terrify You!\", \"Pure Nightmare Fuel\") and the same topic twice in one day."
+    )
+    if topic:
+        try:
+            from trend_engine import ANGLES as _ANGLES
+        except Exception:
+            _ANGLES = {}
+        facts = topic.get("facts") or []
+        facts_txt = "\n".join(f"  - {f}" for f in facts) if facts else "  (none - describe only what the clips show)"
+        topic_block = (
+            f"TOPIC FOR THIS SHORT ({'trending now' if topic.get('source') == 'trend' else 'evergreen'}): {topic.get('topic')}\n"
+            f"ANGLE: {_ANGLES.get(topic.get('angle'), topic.get('angle', ''))}\n"
+            f"VERIFIED FACTS you may state (from today's web search; state nothing else as fact):\n{facts_txt}\n"
+            + (f"STRONGEST HOOK FACT: {topic.get('hook_fact')}\n" if topic.get("hook_fact") else "")
+            + "Build the whole Short around this topic. Pick the candidate clips that SHOW it best; reject the rest.\n"
+            "If the clips cannot support the topic at all, stay as close to it as the footage allows - never describe\n"
+            "things that are not on screen."
+        )
+    else:
+        topic_block = f"COHESIVE THEME: {category.upper()} - find ONE compelling topic in these clips."
 
     return f"""You are an elite viral GTA 6 YouTube Shorts Director & Scriptwriter watching {n_candidates} candidate gameplay clips ({plan[-1]['raw_end']:.2f}s total).
 
@@ -579,19 +635,18 @@ Only state things that are clearly visible in the clips or are well-known confir
 CANDIDATE CLIP WINDOWS (WATCH EVERY CLIP):
 {windows_desc}
 
-MODE: {mode.upper()} | COHESIVE THEME: {category.upper()}
+MODE: {mode.upper()}
 {mode_guidance}
 
-THIS CHANNEL'S REAL RESULTS (learn from them):
-- WINNERS (650-1500 views): "GTA 6's New Heist Mechanics Change Everything!", "Vice City's Living World Is Next Level!",
-  "GTA 6's New Weapon Wheel Changes Everything!", "GTA 6 Car Physics Are Insane!" -> one BROAD core system, short and clear.
-- LOSERS (0-10 views): micro-details ("Ankle Monitor", "Beach NPC Density", "Ray-Tracing", "Night Lighting") and fear-bait
-  ("Will Terrify You!", "Pure Nightmare Fuel", "Breaks Every Rule!", "Will Blow Your Mind!", "Is Unhinged!").
+{topic_block}
+
+{results_block}
 
 TITLE RULES:
 - One BROAD core gameplay pillar: heists, weapons, driving/car physics, police/wanted system, the open world, money, wildlife/Everglades.
 - Vary the wording. Allowed patterns: "GTA 6's [System] Changes Everything!", "[Vice City / GTA 6]'s [Feature] Is Next Level!",
-  "GTA 6 [System] Are Insane!", "Nobody Noticed This GTA 6 [System] Detail", "Do This Before Your First GTA 6 [Activity]".
+  "GTA 6 [System] Are Insane!", "Nobody Noticed This GTA 6 [System] Detail", "Do This Before Your First GTA 6 [Activity]",
+  "GTA 6 Killed This GTA 5 [Feature]", "Stop Doing This In GTA 6 [Activity]", "3 GTA 6 [Topic] Tips You Need".
 - Must NOT repeat or closely resemble any recent title: [{past_str}].
 - <= 55 characters. No hashtags in the title.
 
@@ -600,9 +655,11 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
 2. ONE UNIFIED STORY (Hook -> Escalation -> Payoff). Never "First we see X... next we see Y...".
 3. CLIP SELECTION & REORDERING: pick and reorder ONLY {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices".
    The FIRST clip must be the most visually striking, action-in-progress shot (movement, explosion, chase, crash) - never a slow establishing shot.
-4. STRICT PACING: each "narration" is 6-10 words (one clip, no looping). Punchy, spoken English, no filler words.
-   Target total runtime: 32-42 seconds.
+4. STRICT PACING: each "narration" is 6-9 words (one clip, no looping). Punchy, spoken English, no filler words.
+   Target total runtime: 28-35 seconds. EVERY beat must add a NEW piece of information - no filler, no repeating
+   the hook in other words. Viewers leave gradually when the middle has nothing new.
 5. BEAT 0 (the hook, spoken in the first 2 seconds) must be specific and concrete. Use ONE hook type:
+   - GTA 5 vs 6 (best on this channel): "In GTA 5 you carried 20 guns. Not anymore..."
    - Warning: "Stop doing this in GTA 6 police chases..."
    - Number/result first: "This heist paid out triple because of one choice..."
    - Contrarian: "GTA 6 quietly killed the old weapon wheel..."
@@ -906,7 +963,9 @@ def analyze_video_with_gemini(
     recent_titles: list[str],
     temp_dir: str,
     run_id: str,
-    target_clips: int = 12,
+    target_clips: int = 10,
+    topic: dict[str, Any] | None = None,
+    learning_text: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """
     Have Gemini Vision watch `montage_raw_path` using:
@@ -914,10 +973,11 @@ def analyze_video_with_gemini(
       2) Inline video bytes fallback,
       3) Timestamped JPEG frame-strip fallback.
     """
-    prompt = _build_vision_prompt(plan, mode, category, recent_titles, target_clips=target_clips)
+    prompt = _build_vision_prompt(plan, mode, category, recent_titles, target_clips=target_clips,
+                                  topic=topic, learning_text=learning_text)
     candidate_count = len(plan)
     expected_count = min(target_clips, candidate_count)
-    min_selected = min(10, candidate_count)
+    min_selected = min(8, candidate_count)
     max_selected = min(target_clips, candidate_count)
     errors: list[str] = []
 
@@ -1390,7 +1450,9 @@ def create_narrated_video_sequence(
     category: str | None = None,
     voice: str = "Orion",
     api_key: str | None = None,
-    target_clips: int = 12,
+    target_clips: int = 10,
+    topic: dict[str, Any] | None = None,
+    learning_text: str | None = None,
 ) -> dict[str, Any]:
     """
     Execute the full Video-First (Watch-Then-Narrate) pipeline:
@@ -1411,6 +1473,8 @@ def create_narrated_video_sequence(
     print("   [VN 1/5] 📂 Skenuji knihovnu B-roll a vybírám neokoukané klipy...", flush=True)
     clips = discover_broll_clips(broll_dir, probe_all=False)
     candidate_clips = min(len(clips), max(target_clips + 10, 20))
+    if topic and not category:
+        category = topic.get("category")
     effective_mode, selected_category, plan = select_clip_sequence(
         clips=clips,
         mode=mode,
@@ -1418,6 +1482,7 @@ def create_narrated_video_sequence(
         target_clips=target_clips,
         history=history,
         candidate_clips=candidate_clips,
+        keywords=(topic or {}).get("visual_keywords"),
     )
 
     # Probe exact durations only for the selected clips in `plan` (0.2s vs 25s for 350 clips)
@@ -1460,6 +1525,8 @@ def create_narrated_video_sequence(
         temp_dir=temp_dir,
         run_id=run_id,
         target_clips=target_clips,
+        topic=topic,
+        learning_text=learning_text,
     )
 
     selected_indices = vision_data.get("selected_indices") or list(range(min(target_clips, len(plan))))
@@ -1536,4 +1603,6 @@ def create_narrated_video_sequence(
         "used_clips": used_clips,
         "model_used": model_used,
         "segments": segments,
+        "hook_line": segments[0]["narration"] if segments else "",
+        "topic": topic,
     }
