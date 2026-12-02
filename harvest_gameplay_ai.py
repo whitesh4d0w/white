@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, json, time, shutil, argparse, subprocess
+import os, sys, json, re, time, shutil, argparse, subprocess
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -30,15 +30,22 @@ def load_gemini_client():
     except Exception:
         return None
 
-def classify_frame_with_gemini(client, image_path: Path) -> str:
+def classify_frame_with_gemini(client, image_path: Path) -> str | None:
+    """
+    Returns a B-roll category, "skip" for cutscenes/menus/loading screens, or None when no model answered.
+    Never silently falls back to "city" (that used to dump every clip into one category when the model failed).
+    """
     if not client:
-        return "city"
-    try:
-        from google.genai import types
-        with open(image_path, "rb") as f:
-            img_bytes = f.read()
+        return None
+    from google.genai import types
+    from video_narrator import VISION_MODELS, is_model_unavailable_for_key
 
-        prompt = """Analyze this GTA 6 gameplay frame and classify it into EXACTLY ONE category:
+    with open(image_path, "rb") as f:
+        img_bytes = f.read()
+
+    prompt = """Analyze this GTA 6 frame and classify it into EXACTLY ONE category:
+- 'cutscene' (cinematic story scene: black letterbox bars, no HUD/minimap, dialogue close-ups, scripted camera),
+  also pause menus, maps, phone screens, loading screens, black or blurry frames
 - 'water' (ocean, boats, swamps, beach, flood, water physics, jet skis)
 - 'police' (police cruisers, sirens, helicopters, cop pursuits)
 - 'cars' (car driving, drifting, customization, motorbikes, supercars)
@@ -47,19 +54,27 @@ def classify_frame_with_gemini(client, image_path: Path) -> str:
 
 Output ONLY valid JSON: {"category": "..."}"""
 
-        res = client.models.generate_content(
-            model="gemini-2.0-flash",
-            contents=[types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt],
-            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
-        )
-        data = json.loads(res.text.strip())
-        cat = data.get("category", "city").lower()
-        if cat in ["water", "police", "cars", "heist", "city"]:
-            return cat
-        return "city"
-    except Exception as e:
-        print(f"    [Vision AI] Fallback na city: {e}")
-        return "city"
+    for model_name in VISION_MODELS:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=[types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                    http_options=types.HttpOptions(timeout=60000),
+                ),
+            )
+            cat = str(json.loads(res.text.strip()).get("category", "")).lower().strip()
+            if cat == "cutscene":
+                return "skip"
+            if cat in ["water", "police", "cars", "heist", "city"]:
+                return cat
+        except Exception as e:
+            if is_model_unavailable_for_key(str(e)):
+                continue
+            print(f"    [Vision AI] {model_name} selhal: {str(e)[:120]}")
+    return None
 
 def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5):
     client = load_gemini_client()
@@ -92,6 +107,9 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5):
     print("\n[3/3] Stahuji konkrétní výřezy a analyzuji scénu přes Gemini Vision...")
     ts_now = int(time.time())
     saved_clips = []
+    skipped_cutscenes = 0
+    vision_failures = 0
+    source_id = re.sub(r"[^A-Za-z0-9_-]", "", str(info.get("id", "yt")))[:16] or "yt"
 
     for i, t in enumerate(timestamps, start=1):
         t_start = t
@@ -129,14 +147,27 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5):
         ]
         subprocess.run(cmd_thumb, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # AI Vision analýza
-        cat = "city"
-        if thumb.exists() and client:
-            cat = classify_frame_with_gemini(client, thumb)
+        # AI Vision analýza (cutscény a menu zahazujeme, bez odpovědi modelu klip neukládáme)
+        cat = classify_frame_with_gemini(client, thumb) if thumb.exists() else None
+        if cat is None:
+            vision_failures += 1
+            print("    ⚠️ Zadny Gemini model neodpovedel, klip preskakuji.")
+            if raw_clip.exists(): raw_clip.unlink()
+            if thumb.exists(): thumb.unlink()
+            if vision_failures >= 3 and not saved_clips:
+                print("❌ Gemini Vision 3x po sobe nefunguje (API klic / modely?). Ukoncuji, aby se nestahovalo naprazdno.")
+                return
+            continue
+        if cat == "skip":
+            skipped_cutscenes += 1
+            print("    🎬 Cutscena / menu -> zahazuji.")
+            if raw_clip.exists(): raw_clip.unlink()
+            if thumb.exists(): thumb.unlink()
+            continue
         print(f"    👁️ Gemini Vision detekovalo: {cat.upper()}")
 
         # 9:16 vertikální ořez bez audia (-an) přímo do knihovny
-        out_name = f"{cat}_shirrako_{ts_now}_{i:03d}.mp4"
+        out_name = f"{cat}_{source_id}_{ts_now}_{i:03d}.mp4"
         final_clip = BROLL_DIR / out_name
 
         cmd_crop = [
@@ -158,6 +189,7 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5):
 
     print("\n" + "=" * 65)
     print(f"🎉 HOTOVO! Úspěšně vytvořeno a AI otagováno {len(saved_clips)} nových reálných záběrů.")
+    print(f"   Zahozeno cutscen/menu: {skipped_cutscenes} | bez odpovedi AI: {vision_failures}")
     print("=" * 65)
 
     try:
