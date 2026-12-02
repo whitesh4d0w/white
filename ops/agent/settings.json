@@ -7,9 +7,7 @@
       "Read(//root/gta6_shorts_bot/**)",
       "Read(//root/gta6_auto_fixes/**)",
       "Edit(//root/gta6_auto_fixes/**)",
-      "Write(//root/gta6_auto_fixes/**)",
-      "Edit(//root/gta6_shorts_bot/tuning.json)",
-      "Write(//root/gta6_shorts_bot/tuning.json)"
+      "Edit(//root/gta6_shorts_bot/tuning.json)"
     ],
     "deny": [
       "Read(//root/gta6_shorts_bot/.env)",
@@ -19,7 +17,6 @@
       "Read(**/client_secret*.json)",
       "Read(**/credentials.json)",
       "Edit(**/.env*)",
-      "Write(**/.env*)",
       "WebFetch",
       "WebSearch",
       "Agent",
