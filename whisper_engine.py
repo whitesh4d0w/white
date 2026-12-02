@@ -1,3 +1,4 @@
+import difflib
 import os
 import re
 from datetime import timedelta
@@ -41,6 +42,61 @@ def format_ass_time(sec: float) -> str:
         cs = 0
     return f"{hours}:{minutes:02d}:{s:02d}.{cs:02d}"
 
+def _norm_word(w: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (w or "").lower())
+
+
+def align_script_words(script_segments: list, whisper_words: list) -> list:
+    """
+    Subtitle TEXT from the script, TIMING from Whisper. Each segment (start_time, end_time, narration) is aligned
+    on its own: script words matched to Whisper words take their timestamps ("Vise City" never shows - the script
+    says "Vice City"); the rest (numbers, names Whisper misheard) are spread over the gap by length.
+    """
+    out = []
+    for seg in script_segments or []:
+        try:
+            s0, s1 = float(seg["start_time"]), float(seg["end_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        text = str(seg.get("narration", "")).replace("{", "").replace("}", "").replace("\\", "")
+        toks = [t for t in text.split() if _norm_word(t)]
+        if not toks:
+            continue
+        ww = [w for w in whisper_words if s0 - 0.08 <= (w["start"] + w["end"]) / 2.0 < s1 + 0.08]
+        times = [None] * len(toks)
+        sm = difflib.SequenceMatcher(a=[_norm_word(t) for t in toks], b=[_norm_word(w["word"]) for w in ww],
+                                     autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
+                for k in range(i2 - i1):  # same word, or a misheard one in the same slot ("Vise" for "Vice")
+                    times[i1 + k] = (ww[j1 + k]["start"], ww[j1 + k]["end"])
+        speech_start = max(s0, ww[0]["start"]) if ww else s0
+        speech_end = min(s1, ww[-1]["end"]) if ww else max(s0 + 0.2, s1 - 0.05)
+        i = 0
+        while i < len(toks):
+            if times[i] is not None:
+                i += 1
+                continue
+            j = i
+            while j < len(toks) and times[j] is None:
+                j += 1
+            left = times[i - 1][1] if i > 0 else speech_start
+            right = times[j][0] if j < len(toks) else speech_end
+            if right - left < 0.12 * (j - i):
+                right = left + 0.12 * (j - i)
+            # digits are spoken much longer than they are written ("3" = "three", "50" = "fifty")
+            lens = [max(1, len(_norm_word(t))) * (4 if _norm_word(t).isdigit() else 1) for t in toks[i:j]]
+            total, cur = float(sum(lens)), left
+            for k, ln in enumerate(lens):
+                nxt = cur + (right - left) * ln / total
+                times[i + k] = (cur, nxt)
+                cur = nxt
+            i = j
+        for t, (a, b) in zip(toks, times):
+            out.append({"start": float(a), "end": float(max(b, a + 0.05)), "word": t.upper()})
+    return out
+
+
 def transcribe_and_make_subtitles(
     audio_path: str,
     ass_path: str,
@@ -48,6 +104,7 @@ def transcribe_and_make_subtitles(
     header_title: str = "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | SECRET DETAILS",
     hook_text: str = "",
     show_cta: bool = True,
+    script_segments: list = None,
 ) -> float:
     """
     Transcribes audio using faster-whisper and generates TOP-TIER kinetic karaoke ASS subtitles.
@@ -71,6 +128,11 @@ def transcribe_and_make_subtitles(
                         "end": float(w.end),
                         "word": clean_w
                     })
+
+    if script_segments:
+        aligned = align_script_words(script_segments, words_list)
+        if aligned:
+            words_list = aligned
 
     # Header style, Default (karaoke text), and CTA style
     ass_header = f"""[Script Info]

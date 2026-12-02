@@ -1,0 +1,7 @@
+{
+  "_readme": "Live prompt/topic tweaks (read every cycle; invalid entries are ignored). script_notes: <= 8 notes x 200 chars appended to the script prompt. topics_add: {topic, category (cars|police|water|heist|city), angle (gta5_vs_6|stop_doing|did_you_know|top3|watch_closely|news), visual_keywords}. topics_block: substrings of pool topics to skip. angle_weights: multiplier 0-3 per angle.",
+  "script_notes": [],
+  "topics_add": [],
+  "topics_block": [],
+  "angle_weights": {}
+}

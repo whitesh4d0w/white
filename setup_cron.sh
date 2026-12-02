@@ -16,8 +16,14 @@ LOG_FILE="$BOT_DIR/cron.log"
 JOB_1="45 18 * * * $PY_BIN $BOT_DIR/auto_bot.py --mode auto --schedule 19:00 >> $LOG_FILE 2>&1"
 JOB_2="15 0 * * * $PY_BIN $BOT_DIR/auto_bot.py --mode auto --schedule 00:30 >> $LOG_FILE 2>&1"
 
-# Odstraní případné staré záznamy auto_bot.py a zapíše nové 2 sloty
-(crontab -l 2>/dev/null | grep -v "auto_bot.py" || true; echo "$JOB_1"; echo "$JOB_2") | crontab -
+# Ranni souhrn na Discord a denni kontrola agentem (claude -p, uzke opravneni: ops/agent/)
+JOB_3="30 8 * * * $PY_BIN $BOT_DIR/morning_summary.py >> $BOT_DIR/ops/agent/state/morning.log 2>&1"
+JOB_4="0 10 * * * $BOT_DIR/ops/agent/run_daily.sh >> $BOT_DIR/ops/agent/state/cron_agent.log 2>&1"
 
-echo "✅ Cron nastaven pro 2 Shorts denně (US prime-time):"
-crontab -l | grep "auto_bot.py"
+# Odstraní staré záznamy GTA bota a zapíše nové (ostatní roboti v crontabu zůstanou)
+mkdir -p "$BOT_DIR/ops/agent/state"
+(crontab -l 2>/dev/null | grep -v -e "gta6_shorts_bot/auto_bot.py" -e "morning_summary.py" -e "ops/agent/run_daily.sh" || true
+ echo "$JOB_1"; echo "$JOB_2"; echo "$JOB_3"; echo "$JOB_4") | crontab -
+
+echo "✅ Cron nastaven: 2 Shorts denně, souhrn 08:30, denní kontrola 10:00:"
+crontab -l | grep -e "auto_bot.py" -e "morning_summary" -e "run_daily"

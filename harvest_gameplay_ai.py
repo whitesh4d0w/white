@@ -52,8 +52,8 @@ def load_gemini_client():
         print("❌ GEMINI_API_KEY nenalezen (.env / prostredi).")
         return None
     try:
-        from google import genai
-        return genai.Client(api_key=key)
+        from gemini_client import make_client
+        return make_client(key)  # free key first, spend tracked
     except Exception as e:
         print(f"❌ Nelze nacist google-genai ({e}). Spoustis to pres venv/bin/python3?")
         return None

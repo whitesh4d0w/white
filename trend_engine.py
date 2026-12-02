@@ -4,7 +4,7 @@ trend_engine.py - picks WHAT the next Short is about, before any clips are chose
 
 Sources (best first):
   1. Live GTA 6 trends: Gemini + Google Search grounding finds what players are talking about in the
-     last ~72h (discoveries, easter eggs, tips, patches, GTA 5 vs 6 changes). Cached for 12h in trends.json,
+     last ~72h (discoveries, easter eggs, tips, patches, GTA 5 vs 6 changes). Cached for 24h in trends.json,
      so this costs ~2 Gemini requests per day.
   2. Evergreen topic pool (TOPIC_POOL below): always available, no facts invented, the script sticks
      to what is visible in the clips.
@@ -28,7 +28,7 @@ from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 TRENDS_FILE = BASE_DIR / "trends.json"
-TRENDS_TTL_SEC = 12 * 3600
+TRENDS_TTL_SEC = 24 * 3600  # trends once a day (budget); facts for pool topics are cached 7 days
 VALID_CATEGORIES = ("cars", "police", "water", "heist", "city")
 
 # How each Short is framed. The vision prompt turns these into concrete script instructions.
@@ -45,8 +45,9 @@ ANGLES: dict[str, str] = {
         "Hidden detail: 'Most players never noticed this...' and reveal details visible on screen, one per beat."
     ),
     "top3": (
-        "Countdown: three quick tips or details, say 'Number 3', 'Number 2', 'Number 1' at the start of the beats "
-        "that introduce them; the best one last."
+        "Countdown of exactly THREE points, one verified fact each. Beats: 1-2 hook beats, then 'Number 3' starts the "
+        "beat that introduces point 3, 'Number 2' and 'Number 1' likewise; every point gets 2-3 beats about that ONE "
+        "point (what it is -> what it looks like on screen -> why it matters). The best point is Number 1."
     ),
     "watch_closely": (
         "Visual directive: 'Watch the X in this clip...' and point out what happens on screen beat by beat."
@@ -57,7 +58,32 @@ ANGLES: dict[str, str] = {
     ),
 }
 
-# Evergreen topics: no facts, the script describes what the clips show. Broad pillars did best on the channel.
+# Angles that make claims (tips, differences, mistakes) - allowed only with >= 3 verified facts.
+# Without them the Short drifts into vague filler ("3 GTA 6 Open World Tips You Need" dry run, Dec 2026).
+FACT_ANGLES = ("top3", "stop_doing", "gta5_vs_6")
+MIN_FACTS = 3
+FACTS_FILE = BASE_DIR / "facts_cache.json"
+FACTS_TTL_SEC = 7 * 24 * 3600
+
+FACTS_PROMPT = """Today is {today}. Grand Theft Auto VI was released on November 19, 2026 (story mode, consoles).
+Use Google Search and find exactly 3 concrete, verified gameplay facts for a YouTube Short about:
+"{topic}"
+The Short uses the angle: {angle_desc}
+{angle_need}
+Rules: only facts confirmed by at least one source (Rockstar, gaming press, wikis, Reddit with evidence); no story
+spoilers, no leaks or rumours, no GTA Online exploits. Each fact max 20 words, specific (names, numbers, what you
+press/see), and it must be something generic gameplay footage of "{category}" could illustrate.
+
+Return JSON inside a ```json code block: {{"facts": ["...", "...", "..."], "hook_fact": "most surprising fact, max 15 words"}}"""
+
+_ANGLE_NEEDS = {
+    "top3": "Need: three DIFFERENT practical tips or details about this one topic (one per countdown point).",
+    "stop_doing": "Need: concrete mistakes players make here and, for each, the better way to do it in GTA 6.",
+    "gta5_vs_6": "Need: concrete differences - what it was like in GTA 5 and what GTA 6 does instead.",
+}
+
+# Evergreen topics: facts come from one Google Search per topic (ensure_topic_facts) for FACT_ANGLES,
+# the other angles describe what the clips show. Broad pillars did best on the channel.
 TOPIC_POOL: list[dict[str, Any]] = [
     # cars
     {"topic": "How GTA 6 driving feels compared to GTA 5", "category": "cars", "angle": "gta5_vs_6",
@@ -300,6 +326,137 @@ def load_trends(client=None, force: bool = False) -> list[dict[str, Any]]:
     return cached.get("topics", []) if fresh else []
 
 
+# ----------------------------------------------------------------------------- tuning.json (ops agent)
+# Prompt / topic tweaks without code changes. The daily ops agent may edit ONLY this file live; anything
+# invalid is ignored, so a bad edit can never stop the bot.
+TUNING_FILE = BASE_DIR / "tuning.json"
+
+
+def load_tuning() -> dict[str, Any]:
+    try:
+        raw = json.loads(TUNING_FILE.read_text(encoding="utf-8")) if TUNING_FILE.exists() else {}
+    except Exception as e:
+        print(f"   [Tuning] tuning.json je neplatny ({type(e).__name__}) - ignoruji.")
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    notes = [str(n).strip()[:200] for n in (raw.get("script_notes") or []) if str(n).strip()][:8]
+    add = []
+    for t in (raw.get("topics_add") or [])[:20]:
+        if (isinstance(t, dict) and str(t.get("topic", "")).strip() and t.get("category") in VALID_CATEGORIES
+                and t.get("angle") in ANGLES):
+            kws = [str(k).strip().lower() for k in (t.get("visual_keywords") or []) if str(k).strip()][:6]
+            add.append({"topic": str(t["topic"]).strip()[:90], "category": t["category"], "angle": t["angle"],
+                        "visual_keywords": kws or [t["category"]]})
+    block = [str(b).strip().lower() for b in (raw.get("topics_block") or []) if str(b).strip()][:30]
+    weights = {}
+    for k, v in (raw.get("angle_weights") or {}).items():
+        try:
+            if k in ANGLES:
+                weights[k] = max(0.0, min(3.0, float(v)))
+        except (TypeError, ValueError):
+            pass
+    return {"script_notes": notes, "topics_add": add, "topics_block": block, "angle_weights": weights}
+
+
+def topic_pool() -> list[dict[str, Any]]:
+    """TOPIC_POOL + tuning additions - tuning blocks (substring match, case-insensitive)."""
+    tun = load_tuning()
+    pool = list(TOPIC_POOL) + tun.get("topics_add", [])
+    block = tun.get("topics_block", [])
+    return [t for t in pool if not any(b in t["topic"].lower() for b in block)]
+
+
+# ----------------------------------------------------------------------------- verified facts for pool topics
+
+def _facts_cache() -> dict[str, Any]:
+    try:
+        return json.loads(FACTS_FILE.read_text(encoding="utf-8")) if FACTS_FILE.exists() else {}
+    except Exception:
+        return {}
+
+
+def fetch_topic_facts(client, topic: dict[str, Any], models: list[str] | None = None) -> dict[str, Any] | None:
+    """One grounded search (UTILITY model). Returns {"facts", "hook_fact", "sources"} or None.
+    Answers without web sources do not count (the model may not have searched)."""
+    from google.genai import types
+    try:
+        from video_narrator import UTILITY_MODELS, is_billing_exhausted, is_model_unavailable_for_key
+    except Exception:
+        UTILITY_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+        is_model_unavailable_for_key = lambda e: "404" in e or "403" in e
+        is_billing_exhausted = lambda e: "402" in e and "resource_exhausted" in e.lower()
+    angle = topic.get("angle", "")
+    prompt = FACTS_PROMPT.format(today=datetime.now(timezone.utc).strftime("%B %d, %Y"), topic=topic.get("topic", ""),
+                                 angle_desc=ANGLES.get(angle, angle), angle_need=_ANGLE_NEEDS.get(angle, ""),
+                                 category=topic.get("category", ""))
+    for model in (models or UTILITY_MODELS)[:2]:
+        print(f"   [Fakta] hledam overena fakta pres {model} (Google Search)...", flush=True)
+        try:
+            res = client.models.generate_content(
+                model=model, contents=prompt,
+                config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())],
+                                                   temperature=0.3, http_options=types.HttpOptions(timeout=240000)),
+            )
+            data = _extract_json(getattr(res, "text", "") or "") or {}
+            facts = [str(f).strip() for f in (data.get("facts") or []) if len(str(f).strip()) > 12][:MIN_FACTS]
+            sources: list[str] = []
+            try:
+                for ch in (res.candidates[0].grounding_metadata.grounding_chunks or []):
+                    uri = getattr(getattr(ch, "web", None), "uri", None)
+                    if uri:
+                        sources.append(uri)
+            except Exception:
+                pass
+            if len(facts) >= MIN_FACTS and sources:
+                return {"facts": facts, "hook_fact": str(data.get("hook_fact", "")).strip()[:120], "sources": sources[:5]}
+            print(f"   [Fakta] {model}: {len(facts)} faktu, {len(sources)} zdroju - nestaci.", flush=True)
+        except Exception as e:
+            msg = str(e)
+            if is_billing_exhausted(msg):
+                print("   [Fakta] Gemini kredit vycerpan (402).")
+                break
+            if is_model_unavailable_for_key(msg):
+                continue
+            print(f"   [Fakta] {model} selhal: {msg[:140]}")
+    return None
+
+
+def ensure_topic_facts(client, topic: dict[str, Any] | None) -> dict[str, Any] | None:
+    """
+    FACT_ANGLES need >= 3 verified facts. A topic that has fewer (pool topics have none) gets one grounded search
+    (cached 7 days per topic+angle). Still without facts -> the angle becomes watch_closely (describe the clips).
+    """
+    if not topic or topic.get("angle") not in FACT_ANGLES:
+        return topic
+    if len(topic.get("facts") or []) >= MIN_FACTS:
+        return topic
+    key = f"{topic_key(topic)}|{topic.get('angle')}"
+    cache = _facts_cache()
+    hit = cache.get(key)
+    got = hit if hit and time.time() - float(hit.get("at", 0)) < FACTS_TTL_SEC else None
+    if got is None and client is not None:
+        got = fetch_topic_facts(client, topic)
+        if got:
+            cache[key] = {**got, "at": int(time.time())}
+            try:
+                FACTS_FILE.write_text(json.dumps(cache, indent=1, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+    out = dict(topic)
+    if got:
+        out["facts"] = got["facts"]
+        out["hook_fact"] = got.get("hook_fact") or out.get("hook_fact", "")
+        out["sources"] = got.get("sources", [])
+        out["facts_verified"] = True
+        print(f"   [Fakta] {len(got['facts'])} overenych faktu pro '{topic.get('topic')}' ({topic.get('angle')}).")
+        return out
+    print(f"   [Fakta] bez overenych faktu - format {topic.get('angle')} -> watch_closely.")
+    out["angle"] = "watch_closely"
+    out["angle_downgraded_from"] = topic.get("angle")
+    return out
+
+
 # ----------------------------------------------------------------------------- choosing
 
 def _recent_usage(history: list[dict] | None, hours: float) -> tuple[list[str], list[str]]:
@@ -349,7 +506,8 @@ def choose_topic(
             base = 6.0 if float(t.get("hours_old", 48)) <= 48 else 4.0  # trends win ~2/3 of picks with 6-10 trends
         base *= fit / 5.0
         cands.append((base, t))
-    for t in TOPIC_POOL:
+    tun_w = load_tuning().get("angle_weights", {})
+    for t in topic_pool():
         if clip_counts.get(t["category"], 0) < min_clips or blocked(t, recent_topics_7d):
             continue
         cands.append((1.0, {**t, "facts": [], "hook_fact": "", "sources": [], "source": "pool"}))
@@ -358,7 +516,8 @@ def choose_topic(
 
     weighted = []
     for base, t in cands:
-        w = base * float(cat_w.get(t["category"], 1.0)) * float(ang_w.get(t["angle"], 1.0))
+        w = base * float(cat_w.get(t["category"], 1.0)) * float(ang_w.get(t["angle"], 1.0)) \
+            * float(tun_w.get(t["angle"], 1.0))
         if t["category"] == last_cat:
             w *= 0.5  # variety: avoid the same pillar twice in a row
         weighted.append((max(w, 0.01), t))
@@ -379,10 +538,10 @@ def choose_topic(
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("--refresh", action="store_true", help="stahnout trendy ted (ignoruje 12h cache)")
+    ap.add_argument("--refresh", action="store_true", help="stahnout trendy ted (ignoruje 24h cache)")
     a = ap.parse_args()
     from video_narrator import _load_api_key
-    from google import genai
-    cl = genai.Client(api_key=_load_api_key())
+    from gemini_client import make_client
+    cl = make_client(_load_api_key())
     for t in load_trends(cl, force=a.refresh):
         print(f"- [{t['category']}/{t['angle']}] {t['topic']}  | {t.get('hook_fact', '')}")

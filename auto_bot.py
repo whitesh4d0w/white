@@ -341,13 +341,45 @@ def classify_clip(filename: str) -> str:
         return 'city'
     return 'gameplay'
 
+def _clip_info(path: str) -> dict:
+    try:
+        from clip_index import load_index
+        if not hasattr(_clip_info, "_idx"):
+            _clip_info._idx = load_index(BROLL_DIR)
+        return _clip_info._idx.get(os.path.basename(path), {})
+    except Exception:
+        return {}
+
+
+def _crop_prefix(path: str) -> str:
+    """Bottom crop for clips with burned-in dialogue subtitles (same as the Video-First renderer)."""
+    info = _clip_info(path)
+    if not info.get("has_subtitles"):
+        return ""
+    from video_narrator import sub_crop_filter
+    return sub_crop_filter(info.get("sub_crop"))
+
+
 def get_category_clips(category: str, exclude_clip: str = None) -> list:
     all_brolls = sorted(glob.glob(os.path.join(BROLL_DIR, "*.mp4")))
     if not all_brolls:
         return []
+    # Same rules as the Video-First path: the clip index decides (no cutscenes, no uncroppable subtitles);
+    # the filename prefix is only a fallback for clips that were never indexed.
+    try:
+        from clip_index import usable
+    except Exception:
+        usable = lambda info: True
+    indexed = [c for c in all_brolls if _clip_info(c)]
+    if indexed:
+        all_brolls = [c for c in indexed if usable(_clip_info(c))]
 
     clean_cat = (category or "city").lower()
-    matched = [c for c in all_brolls if classify_clip(os.path.basename(c)) == clean_cat and os.path.getsize(c) > 50000]
+
+    def _cat(c: str) -> str:
+        return _clip_info(c).get("category") or classify_clip(os.path.basename(c))
+
+    matched = [c for c in all_brolls if _cat(c) == clean_cat and os.path.getsize(c) > 50000]
 
     if exclude_clip:
         ex_base = os.path.basename(exclude_clip)
@@ -359,7 +391,7 @@ def get_category_clips(category: str, exclude_clip: str = None) -> list:
 
     # Pouze v nouzovém případě (0 klipů pro kategorii na disku):
     print(f"⚠️ VAROVÁNÍ: Pro kategorii '{clean_cat.upper()}' nebyl v {BROLL_DIR} nalezen žádný klip!")
-    city_curated = [c for c in all_brolls if classify_clip(os.path.basename(c)) == "city" and not os.path.basename(c).startswith("action_gameplay_")]
+    city_curated = [c for c in all_brolls if _cat(c) == "city" and not os.path.basename(c).startswith("action_gameplay_")]
     return city_curated if city_curated else all_brolls
 
 def load_history():
@@ -643,19 +675,29 @@ def generate_voiceover_edge_fallback(text: str, output_audio_path: str):
         communicate = edge_tts.Communicate(text, "en-US-AndrewNeural", rate="+3%")
         await communicate.save(output_audio_path)
 
-    try:
-        asyncio.run(_run())
-    except Exception:
-        cmd = ["edge-tts", "--voice", "en-US-AndrewNeural", "--text", text, "--write-media", output_audio_path]
-        subprocess.run(cmd, check=True)
+    last_err = None
+    for attempt in (1, 2):
+        try:
+            asyncio.run(_run())
+            return
+        except Exception as e:
+            last_err = e
+            print(f"⚠️ Edge-TTS pokus {attempt} selhal: {type(e).__name__}: {str(e)[:120]}")
+            time.sleep(2.0 * attempt)
+    # CLI from the same venv (cron's PATH has no venv/bin)
+    edge_cli = os.path.join(os.path.dirname(sys.executable), "edge-tts")
+    cmd = [edge_cli if os.path.exists(edge_cli) else "edge-tts", "--voice", "en-US-AndrewNeural",
+           "--text", text, "--write-media", output_audio_path]
+    subprocess.run(cmd, check=True, timeout=120)
 
 def generate_voiceover(text: str, output_audio: str, output_ass: str, voice: str = "Orion", api_key: str = None, header_title: str = None) -> float:
-    key = api_key or os.environ.get("GEMINI_API_KEY")
+    key = os.environ.get("GEMINI_API_KEY") if api_key is None else api_key  # "" = Edge-TTS only (free)
     audio_bytes = None
     used_model = None
 
     if key:
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version="v1alpha", timeout=180000))
+        from gemini_client import make_client
+        client = make_client(key, http_options=types.HttpOptions(api_version="v1alpha", timeout=180000))
         MAX_TTS_ATTEMPTS = 5
         for model_name in TTS_MODELS:
             for attempt in range(1, MAX_TTS_ATTEMPTS + 1):
@@ -742,6 +784,49 @@ def ensure_safe_bg_music() -> str:
         print(f"Varování: Hudbu se nepodařilo stáhnout ({e}).")
         return None
 
+def _two_pass_render(video_inputs: list, v_filter: str, voice: str, sfx: str, music: str, dur: float,
+                     output_path: str, label: str) -> bool:
+    """
+    Legacy renders in two simple ffmpeg runs: (1) video only (cuts + subtitles), (2) audio mix muxed onto it.
+    Every clip chain also has fps=30: mixed 30/60 fps sources froze the concat timestamps and ffmpeg duplicated
+    frames forever (66k frames, out_time 0.07 s).
+    One big graph with ~14 video inputs + looped music + amix starved the audio inputs in ffmpeg 4.4: the video
+    was written, the audio never read, ffmpeg spun at 300 % CPU forever and left an mp4 without a moov atom
+    (Dec 2026 dry run). Both runs have a timeout.
+    """
+    tmp_video = output_path + ".video.mp4"
+    try:
+        r1 = subprocess.run([FFMPEG_PATH, "-y", "-nostdin", *video_inputs, "-filter_complex", v_filter,
+                             "-map", "[vout]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                             "-t", f"{dur + 0.3:.3f}", tmp_video], capture_output=True, text=True, timeout=600)
+        if r1.returncode != 0 or not os.path.exists(tmp_video):
+            print(f"FFmpeg {label} (video) selhal! Stderr:\n{r1.stderr[-600:]}")
+            return False
+        a_inputs = ["-i", tmp_video, "-i", voice, "-i", sfx]
+        if music and os.path.exists(music):
+            a_inputs += ["-stream_loop", "-1", "-i", music]
+            a_filter = ("[3:a]volume=0.07[bg];[1:a]volume=1.0[voice];[2:a]volume=0.85[sfx];"
+                        "[voice][bg][sfx]amix=inputs=3:duration=first:dropout_transition=2[aout]")
+        else:
+            a_filter = "[1:a]volume=1.0[voice];[2:a]volume=0.85[sfx];[voice][sfx]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        r2 = subprocess.run([FFMPEG_PATH, "-y", "-nostdin", *a_inputs, "-filter_complex", a_filter,
+                             "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                             "-t", f"{dur + 0.3:.3f}", "-movflags", "+faststart", output_path],
+                            capture_output=True, text=True, timeout=300)
+        if r2.returncode != 0:
+            print(f"FFmpeg {label} (audio) selhal! Stderr:\n{r2.stderr[-600:]}")
+            return False
+        return True
+    except subprocess.TimeoutExpired:
+        print(f"FFmpeg {label} prekrocil casovy limit - render zrusen.")
+        return False
+    finally:
+        try:
+            os.remove(tmp_video)
+        except OSError:
+            pass
+
+
 def render_multicut_video(audio_path: str, ass_path: str, output_path: str, target_dur: float, category: str = "city") -> bool:
     category_clips = get_category_clips(category)
     if not category_clips:
@@ -769,6 +854,7 @@ def render_multicut_video(audio_path: str, ass_path: str, output_path: str, targ
     inputs = []
     for c in chosen_clips:
         inputs.extend(["-i", c])
+    video_inputs = list(inputs)
     inputs.extend(["-i", audio_path])
     voice_idx = len(chosen_clips)
 
@@ -795,7 +881,7 @@ def render_multicut_video(audio_path: str, ass_path: str, output_path: str, targ
         start_trim = (occ * 1.5) % 2.5
 
         filter_chains.append(
-            f"[{i}:v]trim=start={start_trim:.2f}:duration={clip_len},setpts=PTS-STARTPTS,{scale_crop}[v{i}]"
+            f"[{i}:v]trim=start={start_trim:.2f}:duration={clip_len},setpts=PTS-STARTPTS,fps=30,{_crop_prefix(c)}{scale_crop}[v{i}]"
         )
         concat_video_inputs.append(f"[v{i}]")
 
@@ -806,38 +892,9 @@ def render_multicut_video(audio_path: str, ass_path: str, output_path: str, targ
     sub_filter = f"subtitles=filename='{ass_esc}'" if os.name == 'nt' else f"subtitles='{ass_esc}'"
     filter_chains.append(f"[vbase]{sub_filter}[vout]")
 
-    if music_idx is not None:
-        filter_chains.append(
-            f"[{music_idx}:a]volume=0.07[bg];"
-            f"[{voice_idx}:a]volume=1.0[voice];"
-            f"[{sfx_idx}:a]volume=0.85[sfx];"
-            f"[voice][bg][sfx]amix=inputs=3:duration=first:dropout_transition=2[aout]"
-        )
-    else:
-        filter_chains.append(
-            f"[{voice_idx}:a]volume=1.0[voice];"
-            f"[{sfx_idx}:a]volume=0.85[sfx];"
-            f"[voice][sfx]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-        )
-
-    full_filter = ";".join(filter_chains)
-
-    cmd = [
-        FFMPEG_PATH, "-y",
-        *inputs,
-        "-filter_complex", full_filter,
-        "-map", "[vout]",
-        "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "192k",
-        "-t", str(target_dur + 0.3),
-        output_path
-    ]
-
     t0 = time.time()
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        print(f"FFmpeg selhal! Stderr:\n{res.stderr[-600:]}")
+    if not _two_pass_render(video_inputs, ";".join(filter_chains), audio_path, sfx_path,
+                            bg_music if music_idx is not None else None, target_dur, output_path, "multicut"):
         return False
     print(f"-> Top-Tier multicut video ({len(chosen_clips)} střihů z kategorie {category.upper()}, punch-in, SFX) vyrenderováno za {time.time() - t0:.1f}s.")
     return True
@@ -867,8 +924,8 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
     p2_dur = 4.0
 
     filter_segments = [
-        f"[0:v]trim=0:{p1_dur:.2f},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v0];",
-        f"[0:v]trim={p2_native_start:.2f}:{p2_native_start + p2_native_dur:.2f},setpts=1.33333*(PTS-STARTPTS),scale=1458:2592,crop=1080:1920:(in_w-out_w)/2:(in_h-out_h)/2,setsar=1[v1];"
+        f"[0:v]trim=0:{p1_dur:.2f},setpts=PTS-STARTPTS,fps=30,{_crop_prefix(clip_path)}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v0];",
+        f"[0:v]trim={p2_native_start:.2f}:{p2_native_start + p2_native_dur:.2f},setpts=1.33333*(PTS-STARTPTS),fps=30,{_crop_prefix(clip_path)}scale=1458:2592,crop=1080:1920:(in_w-out_w)/2:(in_h-out_h)/2,setsar=1[v1];"
     ]
     concat_parts = ["[v0]", "[v1]"]
     cut_timestamps = [p1_dur, p1_dur + p2_dur]
@@ -902,7 +959,7 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
                 scale_crop = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1"
 
             filter_segments.append(
-                f"[{idx}:v]trim=0:{supp_dur:.2f},setpts=PTS-STARTPTS,{scale_crop}[v_supp_{i}];"
+                f"[{idx}:v]trim=0:{supp_dur:.2f},setpts=PTS-STARTPTS,fps=30,{_crop_prefix(supp_file)}{scale_crop}[v_supp_{i}];"
             )
             concat_parts.append(f"[v_supp_{i}]")
             cut_timestamps.append(p1_dur + p2_dur + (i + 1) * supp_dur)
@@ -915,6 +972,7 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
 
     v_chain = "".join(filter_segments) + f"{concat_str}concat=n={num_concat}:v=1:a=0[vcat];[vcat]eq=contrast=1.06:saturation=1.08:brightness=0.01,{sub_filter}[vout]"
 
+    video_inputs = list(inputs)
     inputs.extend(["-i", audio_path])
     voice_idx = next_input_idx
     next_input_idx += 1
@@ -926,30 +984,9 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
     sfx_idx = next_input_idx
     next_input_idx += 1
 
-    if bg_music and os.path.exists(bg_music):
-        inputs.extend(["-stream_loop", "-1", "-i", bg_music])
-        music_idx = next_input_idx
-        next_input_idx += 1
-        filter_complex = f"{v_chain};[{music_idx}:a]volume=0.07[bg];[{voice_idx}:a]volume=1.0[voice];[{sfx_idx}:a]volume=0.85[sfx];[voice][bg][sfx]amix=inputs=3:duration=first:dropout_transition=2[aout]"
-    else:
-        filter_complex = f"{v_chain};[{voice_idx}:a]volume=1.0[voice];[{sfx_idx}:a]volume=0.85[sfx];[voice][sfx]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-
-    cmd = [
-        FFMPEG_PATH, "-y",
-        *inputs,
-        "-filter_complex", filter_complex,
-        "-map", "[vout]",
-        "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "192k",
-        "-t", str(target_dur + 0.3),
-        output_path
-    ]
-
     t0 = time.time()
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        print(f"FFmpeg breakdown render selhal! Stderr:\n{res.stderr[-600:]}")
+    if not _two_pass_render(video_inputs, v_chain, audio_path, sfx_path, bg_music, target_dur, output_path,
+                            "breakdown"):
         return False
     print(f"-> Top-Tier Breakdown video ({eff_category.upper()}) se slow-mo zoomem, punch-in a SFX ({num_concat} segmentů) vyrenderováno za {time.time() - t0:.1f}s.")
     return True
@@ -1053,7 +1090,8 @@ def render_narrated_final_video(
 
 def _run_legacy_fallback(mode: str, key: str, ts: int):
     """Fallback flow when Video-First Vision narration is unavailable."""
-    client = genai.Client(api_key=key) if key else None
+    # Never published -> never worth Gemini money: offline topic + Edge-TTS only (budget 300 CZK/month).
+    client = None
     chosen_mode = random.choice(["news", "breakdown"]) if mode == "auto" else mode
     valid_scenes = []
     if chosen_mode == "breakdown":
@@ -1083,7 +1121,7 @@ def _run_legacy_fallback(mode: str, key: str, ts: int):
     aud = os.path.join(TEMP_DIR, f"voice_{ts}.mp3")
     ass = os.path.join(TEMP_DIR, f"subs_{ts}.ass")
     header_title = _build_header_title(category)
-    dur = generate_voiceover(script, aud, ass, voice="Orion", api_key=key, header_title=header_title)
+    dur = generate_voiceover(script, aud, ass, voice="Orion", api_key="", header_title=header_title)
 
     safe_title = "".join(c for c in title if c.isalnum() or c in (" ", "_", "-")).replace(" ", "_")
     out_path = os.path.join(OUTPUT_DIR, f"Short_{safe_title}_{ts}.mp4")
@@ -1135,6 +1173,41 @@ def _release_run_lock(fh) -> None:
 OUTPUT_MAX_AGE_DAYS = 3
 
 
+def _report(dry_run: bool, ok: bool, slot, title, url: str = "", reasons: list = None, metrics: dict = None) -> None:
+    """QA log for every cycle; Discord only for real (non dry-run) cycles. Never raises."""
+    metrics = dict(metrics or {})
+    try:
+        import gemini_client
+        cost = gemini_client.finish_run(title=title or "", ok=ok)
+        if cost:
+            metrics["cost_paid_czk"] = cost["paid_czk"]
+            metrics["cost_equiv_czk"] = cost["equiv_czk"]
+    except Exception:
+        pass
+    try:
+        from qa_gate import log_result
+        log_result({"slot": slot, "title": title, "ok": ok, "url": url, "dry_run": dry_run,
+                    "reasons": reasons or [], **(metrics or {})})
+    except Exception:
+        pass
+    if dry_run:
+        return
+    try:
+        import notifier
+        m = metrics or {}
+        details = (f"slot {slot or '-'} | {m.get('variant', '?')} {m.get('duration', '?')} s | skore {m.get('score', '?')}"
+                   if m.get("duration") else f"slot {slot or '-'}")
+        if "cost_equiv_czk" in m:
+            details += f" | Gemini {m['cost_paid_czk']:.2f} Kc (tokeny v hodnote {m['cost_equiv_czk']:.2f} Kc)"
+        if ok:
+            notifier.notify_success(title or "?", url, details)
+        else:
+            notifier.notify_failure("; ".join(reasons or ["neznamy duvod"])[:900],
+                                    (f"'{title}' | " if title else "") + details)
+    except Exception as e:
+        print(f"⚠️ Notifikace selhala: {type(e).__name__}")
+
+
 def _purge_old_outputs(max_age_days: float = OUTPUT_MAX_AGE_DAYS) -> None:
     """Delete rendered videos in output/ older than `max_age_days` (by mtime). Runs inside the run lock,
     so a render in progress is never touched; symlinks and non-video files are left alone."""
@@ -1174,6 +1247,10 @@ def run_cycle(
     try:
         _run_cycle_locked(schedule=schedule, privacy=privacy, dry_run=dry_run, mode=mode, no_upload=no_upload,
                           length=length)
+    except Exception as e:
+        _report(dry_run=bool(dry_run or no_upload), ok=False, slot=schedule, title=None,
+                reasons=[f"pad cyklu: {type(e).__name__}: {str(e)[:300]}"])
+        raise
     finally:
         _release_run_lock(lock_fh)
 
@@ -1192,6 +1269,11 @@ def _run_cycle_locked(
     # Local server time (the LXC runs in Europe/Prague) -> lets us check in cron.log that cron fires on time.
     print(f"Start: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} | slot: {schedule or '-'}")
     _purge_old_outputs()
+    try:
+        import gemini_client
+        gemini_client.start_run(label=f"slot {schedule or '-'}" + (" dry-run" if (dry_run or no_upload) else ""))
+    except Exception as e:
+        print(f"⚠️ Sledovani utraty nedostupne: {e}")
 
     key = os.environ.get("GEMINI_API_KEY")
     ts = int(time.time())
@@ -1224,15 +1306,18 @@ def _run_cycle_locked(
         print(f"⚠️ Analytics přeskočeno: {e}")
     try:
         from google import genai as _genai
-        from trend_engine import choose_topic, load_trends
+        from trend_engine import choose_topic, ensure_topic_facts, load_trends
         from video_narrator import _load_api_key, discover_broll_clips
-        _tclient = _genai.Client(api_key=_load_api_key(api_key=key, broll_dir=BROLL_DIR))
+        from gemini_client import make_client
+        _tclient = make_client(_load_api_key(api_key=key, broll_dir=BROLL_DIR))
         clip_counts = {}
         for _c in discover_broll_clips(BROLL_DIR):
             clip_counts[_c["category"]] = clip_counts.get(_c["category"], 0) + 1
         topic = choose_topic(history, clip_counts, trends=load_trends(_tclient), learning=learning)
         if topic:
             print(f"🎯 Téma: [{topic['source']} | {topic['category']} | {topic['angle']}] {topic['topic']}")
+            # top3 / stop_doing / gta5_vs_6 only with >= 3 verified facts (1 grounded search), else watch_closely
+            topic = ensure_topic_facts(_tclient, topic)
     except Exception as e:
         print(f"⚠️ Výběr tématu selhal ({e}), téma se určí z klipů jako dřív.")
 
@@ -1247,6 +1332,7 @@ def _run_cycle_locked(
     cta_line = ""
 
     temp_artifacts = []
+    narrated = None
     try:
         print("[1/4] Sestavuji tichý B-roll sestřih a spouštím Gemini Vision (Watch-Then-Narrate)...")
         narrate_kwargs = dict(
@@ -1303,7 +1389,9 @@ def _run_cycle_locked(
         print("[3/4] Generuji Whisper ASS karaoke titulky a finální video s hudbou a SFX...")
         header_title = _build_header_title(category)
         whisper_dur = transcribe_and_make_subtitles(
-            audio_path, ass_path, header_title=header_title, hook_text=narrated.get("hook_text", "")
+            audio_path, ass_path, header_title=header_title, hook_text=narrated.get("hook_text", ""),
+            # subtitle text = the script (Whisper only times the words: no "Vise City")
+            script_segments=segments,
         )
         if total_dur <= 0.0:
             total_dur = whisper_dur
@@ -1323,12 +1411,15 @@ def _run_cycle_locked(
         # 402 = prepaid Gemini credits are gone. No retries, no fallback video: this slot is skipped.
         print(f"⛔ Gemini kredit vyčerpán (402) - slot {schedule or ''} vynechávám, nic se nepublikuje. ({str(bill_err)[:160]})")
         print("   Dobij kredit v AI Studiu; další cron běh to zkusí znovu.")
+        _report(dry_run=skip_upload, ok=False, slot=schedule, title=None,
+                reasons=["Gemini kredit vycerpan (402) - dobij kredit v AI Studiu"])
         return
     except VideoNarratorError as vn_err:
         # The legacy pipeline (old prompts, generic clips) is never good enough to go public:
         # it only renders into output/ for a manual look, upload is forced off.
         print(f"⚠️ Video-First pipeline selhal ({vn_err}). Legacy fallback jen vyrenderuje video do output/ - NEPUBLIKUJE se.")
         skip_upload = True
+        narrated = None
         success, out_path, title, description, script, category, chosen_mode, used_clips = _run_legacy_fallback(
             mode=mode, key=key, ts=ts
         )
@@ -1337,9 +1428,29 @@ def _run_cycle_locked(
 
     if not success:
         print("Chyba při renderování videa!")
+        _report(dry_run=skip_upload, ok=False, slot=schedule, title=title, reasons=["render videa selhal (ffmpeg)"])
         sys.exit(1)
 
     print(f"\nUSPECH! Video vyrenderováno: {os.path.basename(out_path)}")
+
+    # 3b. Quality gate: anything below the bar skips the slot (nothing goes public).
+    qa_metrics: dict = {}
+    if narrated is None:
+        _report(dry_run=skip_upload, ok=False, slot=schedule, title=title,
+                reasons=["Video-First pipeline selhal, legacy video jen v output/ (nepublikuje se)"])
+    else:
+        from qa_gate import check as _qa_check
+        qa_ok, qa_reasons, qa_metrics = _qa_check(narrated, out_path, BROLL_DIR)
+        print(f"[QA] {'PROSLO' if qa_ok else 'NEPROSLO'} | skore {qa_metrics.get('score')} | "
+              f"{qa_metrics.get('duration')} s ({qa_metrics.get('variant')}) | CTA {qa_metrics.get('cta')}")
+        for r_ in qa_reasons:
+            print(f"   [QA] {r_}")
+        if not qa_ok:
+            if not skip_upload:
+                print(f"⛔ Quality gate neprosel - slot {schedule or ''} vynechavam, video zustava v output/.")
+            _report(dry_run=skip_upload, ok=False, slot=schedule, title=title, reasons=qa_reasons, metrics=qa_metrics)
+            skip_upload = True
+            narrated = None  # already reported
 
     # 4. Upload & Uložení do historie
     if not skip_upload:
@@ -1354,6 +1465,10 @@ def _run_cycle_locked(
                 duration=round(float(total_dur or 0.0), 1), length_variant=length_variant, cta_line=cta_line,
             )
             print(f"-> Téma '{title}' úspěšně uloženo do historie kanálu.")
+            _report(dry_run=False, ok=True, slot=schedule, title=title, url=vid_url, metrics=qa_metrics)
+        else:
+            _report(dry_run=False, ok=False, slot=schedule, title=title, reasons=["YouTube upload nevratil URL"],
+                    metrics=qa_metrics)
 
         # 5. Cross-post na TikTok přes Buffer (pokud je nastaven klíč)
         if os.getenv("BUFFER_API_KEY"):
@@ -1377,6 +1492,8 @@ def _run_cycle_locked(
             print(f"⚠️ Video {os.path.basename(out_path)} ponecháno na disku, protože YouTube upload nevrátil URL.")
     else:
         print("[DRY RUN / NO UPLOAD] Nahrávání přeskočeno, video zachováno.")
+        if narrated is not None:  # dry run that passed QA: log it (no Discord message)
+            _report(dry_run=True, ok=True, slot=schedule, title=title, metrics=qa_metrics)
 
     print("\n" + "=" * 60)
     print("  CYKLUS DOKONCEN! VIDEO VYTVORENO BEZ COPYRIGHT CLAIMS.")

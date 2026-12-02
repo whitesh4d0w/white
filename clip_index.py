@@ -30,21 +30,148 @@ TEMP_DIR = BASE_DIR / "temp"
 INDEX_NAME = "clip_index.json"
 CATEGORIES = ["water", "police", "cars", "heist", "city"]
 
-# Frame tagging: Hydrogen first (project rule: Carbon only writes scripts, everything else Hydrogen).
-TAG_MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+# Frame tagging: Flash-Lite first (cheapest, $0.30/$2.50 per 1M; budget 300 CZK/month), Hydrogen as fallback.
+TAG_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
 
-TAG_PROMPT = """You get {n} GTA 6 frames, numbered 0..{last}. For EACH frame return:
+TAG_PROMPT = """You get {n} GTA 6 images, numbered 0..{last}. An image is one clip: either one frame or two frames of
+the same clip side by side (judge both halves together). For EACH image return:
 - "category": exactly one of
    'cutscene' (cinematic story scene: letterbox bars, no HUD/minimap, dialogue close-up, scripted camera;
                also pause menus, map/phone/loading screens, black or blurry frames),
    'water' (ocean, boats, swamps, beach, jet skis), 'police' (cop cars, sirens, helicopters, pursuits),
    'cars' (driving, drifting, customization, motorbikes), 'heist' (gunfights, weapons, robberies, explosions),
    'city' (streets, pedestrians, buildings, clubs, malls, interiors)
+- "has_subtitles": true when in-game dialogue subtitles (lines of spoken text, usually white, in the lower part of the
+   picture) are visible in ANY frame. HUD, minimap, button prompts, street signs and shop names are NOT subtitles.
 - "desc": what is visibly happening, max 12 words, concrete (vehicle type/colour, place, action, time of day)
 - "keywords": 3-6 lowercase single words for searching (objects, actions, places)
 
-Return ONLY valid JSON: {{"results": [{{"i": 0, "category": "...", "desc": "...", "keywords": ["..."]}}, ...]}}
+Return ONLY valid JSON: {{"results": [{{"i": 0, "category": "...", "has_subtitles": false, "desc": "...", "keywords": ["..."]}}, ...]}}
 with exactly {n} entries."""
+
+# Dark / blurry thresholds (calibrated Dec 2026 on 452 clips: luma < 30 = night scene you can barely read,
+# sharp < 150 = smoke, underwater haze, motion blur). Such clips must never end a Short or carry the CTA.
+DARK_LUMA = 30.0
+BLURRY_SHARP = 150.0
+_Q_W, _Q_H = 144, 256
+
+
+def measure_quality(path: str | Path) -> dict[str, float] | None:
+    """Mean brightness (0-255) and sharpness (variance of the Laplacian) of 4 frames (1 fps). Local, free."""
+    import numpy as np
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        raw = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-vf",
+                              f"fps=1,scale={_Q_W}:{_Q_H},format=gray", "-frames:v", "4", "-f", "rawvideo", "-"],
+                             capture_output=True, timeout=60).stdout
+    except Exception:
+        return None
+    n = len(raw) // (_Q_W * _Q_H)
+    if n == 0:
+        return None
+    f = np.frombuffer(raw[:n * _Q_W * _Q_H], np.uint8).reshape(n, _Q_H, _Q_W).astype(np.float32)
+    lap = -4 * f[:, 1:-1, 1:-1] + f[:, :-2, 1:-1] + f[:, 2:, 1:-1] + f[:, 1:-1, :-2] + f[:, 1:-1, 2:]
+    return {"luma": round(float(f.mean()), 1), "sharp": round(float(np.median(lap.reshape(n, -1).var(axis=1))), 1)}
+
+
+# Burned-in dialogue subtitles: cropped away at render time instead of dropping the clip. Measured per clip
+# (sub_crop = fraction cut from the bottom, the frame is then zoomed back to 1080x1920 from the top centre).
+# Dec 2026, 200 clips: subtitle top edge median 0.886 of the height, 5th pct 0.833 -> a fixed 10 % crop left
+# half-cut text; per-clip crop + 2 % margin, max 22 % (beyond that the zoom hurts -> clip stays unused).
+MAX_SUB_CROP = 0.22
+SUB_CROP_MARGIN = 0.02
+
+
+def subtitle_top(path: str | Path) -> float | None:
+    """Highest top edge (0..1 of the height) of white subtitle-like text in the lower part of 9 frames."""
+    import numpy as np
+    w, h = 360, 640
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        raw = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-vf",
+                              f"fps=2,scale={w}:{h},format=gray", "-frames:v", "9", "-f", "rawvideo", "-"],
+                             capture_output=True, timeout=60).stdout
+    except Exception:
+        return None
+    n = len(raw) // (w * h)
+    if n == 0:
+        return None
+    frames = np.frombuffer(raw[:n * w * h], np.uint8).reshape(n, h, w).astype(np.int16)
+    y0, y1 = int(h * 0.62), int(h * 0.985)
+    tops = []
+    for fr in frames:
+        reg = fr[y0:y1]
+        # white glyph pixels next to a sharp horizontal edge (text strokes), counted per row
+        edge = (reg[:, 1:] > 190) & (np.abs(np.diff(reg, axis=1)) > 70)
+        rows = np.where(edge.sum(axis=1) >= 10)[0]
+        for r in rows:
+            if ((rows >= r) & (rows <= r + 6)).sum() >= 4:  # a band of text, not one bright line
+                tops.append((y0 + int(r)) / h)
+                break
+    return min(tops) if tops else None
+
+
+def subtitle_crop_for(path: str | Path) -> float | None:
+    """Bottom crop that removes the subtitles, or None when they cannot be found / sit too high."""
+    top = subtitle_top(path)
+    if top is None:
+        return None
+    crop = round(1.0 - top + SUB_CROP_MARGIN + 0.005, 3)
+    return crop if crop <= MAX_SUB_CROP else None
+
+
+def usable(info: dict[str, Any]) -> bool:
+    """Clip may be used: not skip, and subtitles (if any) can be cropped away."""
+    if not info or info.get("category") == "skip":
+        return False
+    return not info.get("has_subtitles") or bool(info.get("sub_crop"))
+
+
+def fill_sub_crop(broll_dir: str | Path = BROLL_DIR, force: bool = False, workers: int = 6) -> dict[str, int]:
+    """Measure sub_crop for clips flagged has_subtitles (local, free)."""
+    from concurrent.futures import ThreadPoolExecutor
+    idx = load_index(broll_dir)
+    todo = [k for k, v in idx.items() if v.get("has_subtitles") and (force or "sub_crop" not in v)
+            and (Path(broll_dir) / k).exists()]
+    if not todo:
+        return {"measured": 0, "croppable": 0}
+    with ThreadPoolExecutor(workers) as ex:
+        res = list(ex.map(lambda k: subtitle_crop_for(Path(broll_dir) / k), todo))
+    entries = {k: {**idx[k], "sub_crop": c} for k, c in zip(todo, res)}
+    update_index(entries, broll_dir)
+    return {"measured": len(todo), "croppable": sum(1 for c in res if c)}
+
+
+def is_low_quality(info: dict[str, Any]) -> bool:
+    """True for dark or blurry clips (unknown quality counts as fine)."""
+    luma, sharp = info.get("luma"), info.get("sharp")
+    return (luma is not None and float(luma) < DARK_LUMA) or (sharp is not None and float(sharp) < BLURRY_SHARP)
+
+
+def quality_score(info: dict[str, Any]) -> float:
+    """0..1, higher = brighter and sharper (used to pick the clip under the CTA)."""
+    luma = float(info.get("luma") if info.get("luma") is not None else 60.0)
+    sharp = float(info.get("sharp") if info.get("sharp") is not None else 500.0)
+    return 0.5 * min(luma / 90.0, 1.0) + 0.5 * min(sharp / 1000.0, 1.0)
+
+
+def fill_quality(broll_dir: str | Path = BROLL_DIR, names: list[str] | None = None, workers: int = 6) -> int:
+    """Measure clips that have no luma/sharp in the index yet (all, or just `names`). Returns how many."""
+    from concurrent.futures import ThreadPoolExecutor
+    idx = load_index(broll_dir)
+    pool = names if names is not None else [p.name for p in Path(broll_dir).glob("*.mp4")]
+    todo = [n for n in pool if "luma" not in idx.get(n, {}) and (Path(broll_dir) / n).exists()]
+    if not todo:
+        return 0
+    with ThreadPoolExecutor(workers) as ex:
+        res = list(ex.map(lambda n: measure_quality(Path(broll_dir) / n), todo))
+    entries = {}
+    for n, q in zip(todo, res):
+        if q:
+            entries[n] = {**idx.get(n, {}), **q}
+    if entries:
+        update_index(entries, broll_dir)
+    return len(entries)
 
 
 class TagStats:
@@ -142,7 +269,8 @@ def tag_frames(client, frames: list[Path], models: list[str] | None = None) -> l
                 )
                 data = json.loads((res.text or "").strip())
                 items = data.get("results", data) if isinstance(data, dict) else data
-                out: list[dict[str, Any]] = [{"category": "skip", "desc": "", "keywords": []} for _ in frames]
+                out: list[dict[str, Any]] = [{"category": "skip", "has_subtitles": False, "desc": "", "keywords": []}
+                                             for _ in frames]
                 got = 0
                 for it in items:
                     i = int(it.get("i", -1))
@@ -151,8 +279,12 @@ def tag_frames(client, frames: list[Path], models: list[str] | None = None) -> l
                     cat = str(it.get("category", "")).lower().strip()
                     kws = [re.sub(r"[^a-z0-9 ]", "", str(k).lower()).strip()
                            for k in (it.get("keywords") or [])][:6]
+                    subs = it.get("has_subtitles") is True or str(it.get("has_subtitles", "")).lower() == "true"
                     out[i] = {
+                        # dialogue subtitles keep the real category: the renderer crops them away (sub_crop),
+                        # clips whose subtitles sit too high stay unused (see usable())
                         "category": "skip" if cat == "cutscene" else (cat if cat in CATEGORIES else "skip"),
+                        "has_subtitles": bool(subs),
                         "desc": str(it.get("desc", "")).strip()[:100],
                         "keywords": [k for k in kws if k],
                     }
@@ -175,8 +307,14 @@ def tag_frames(client, frames: list[Path], models: list[str] | None = None) -> l
 
 
 def _frame(ffmpeg: str, clip: Path, out: Path) -> bool:
-    res = subprocess.run([ffmpeg, "-y", "-nostdin", "-ss", "2.0", "-i", str(clip), "-frames:v", "1",
-                          "-vf", "scale=360:-2", "-q:v", "4", str(out)], capture_output=True, timeout=60)
+    """Two frames (0.8 s and 3.2 s) side by side: dialogue subtitles are often visible only part of the clip."""
+    res = subprocess.run([ffmpeg, "-y", "-nostdin", "-ss", "0.8", "-i", str(clip), "-ss", "3.2", "-i", str(clip),
+                          "-filter_complex", "[0:v]scale=320:-2[a];[1:v]scale=320:-2[b];[a][b]hstack=inputs=2",
+                          "-frames:v", "1", "-q:v", "4", str(out)], capture_output=True, timeout=60)
+    if res.returncode != 0 or not out.exists() or out.stat().st_size <= 1500:
+        # very short clip: fall back to one frame
+        res = subprocess.run([ffmpeg, "-y", "-nostdin", "-ss", "1.0", "-i", str(clip), "-frames:v", "1",
+                              "-vf", "scale=320:-2", "-q:v", "4", str(out)], capture_output=True, timeout=60)
     return res.returncode == 0 and out.exists() and out.stat().st_size > 1500
 
 
@@ -191,7 +329,11 @@ def index_library(client, broll_dir: Path = BROLL_DIR, retag_all: bool = False, 
     print(f"Klipu v knihovne: {len(clips)} | k otagovani: {len(todo)} | ~{(len(todo) + batch - 1) // batch} requestu")
     work = TEMP_DIR / f"index_{int(time.time())}"
     work.mkdir(parents=True, exist_ok=True)
-    stats = {"tagged": 0, "skip": 0, "changed_category": 0}
+    n_q = fill_quality(broll_dir)
+    if n_q:
+        print(f"Jas/ostrost zmerena u {n_q} klipu (lokalne, zdarma).")
+        idx = load_index(broll_dir)
+    stats = {"tagged": 0, "skip": 0, "changed_category": 0, "subtitles": 0}
     try:
         for start in range(0, len(todo), batch):
             chunk = todo[start:start + batch]
@@ -210,17 +352,25 @@ def index_library(client, broll_dir: Path = BROLL_DIR, retag_all: bool = False, 
             entries = {}
             for c, info in zip(ok_clips, infos):
                 old_prefix = c.name.split("_", 1)[0]
+                if info.get("has_subtitles"):
+                    stats["subtitles"] += 1
                 if info["category"] == "skip":
                     stats["skip"] += 1
                 elif old_prefix in CATEGORIES and old_prefix != info["category"]:
                     stats["changed_category"] += 1
-                entries[c.name] = {**info, "tagged_at": int(time.time())}
+                prev = idx.get(c.name, {})
+                q = {k: prev[k] for k in ("luma", "sharp", "sub_crop") if k in prev}
+                entries[c.name] = {**info, **q, "tagged_at": int(time.time())}
                 stats["tagged"] += 1
             update_index(entries, broll_dir)
             print(f"  [{min(start + batch, len(todo))}/{len(todo)}] ulozeno do {INDEX_NAME}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print(f"Hotovo: otagovano {stats['tagged']}, cutscena/menu (nepouzije se) {stats['skip']}, "
+    sc = fill_sub_crop(broll_dir)
+    if sc["measured"]:
+        print(f"Titulky: zmereno {sc['measured']} klipu, orezem zachranitelnych {sc['croppable']}.")
+    print(f"Hotovo: otagovano {stats['tagged']}, nepouzije se (cutscena/menu/titulky) {stats['skip']}, "
+          f"z toho s titulky dialogu {stats['subtitles']}, "
           f"jina kategorie nez v nazvu souboru {stats['changed_category']} | Gemini requestu: {TagStats.requests}")
     return stats
 

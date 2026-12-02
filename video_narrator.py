@@ -54,8 +54,13 @@ except ImportError:
 
 try:
     from clip_index import load_index as _load_clip_index, relevance as _clip_relevance
+    from clip_index import fill_quality as _fill_quality, is_low_quality as _is_low_quality
+    from clip_index import quality_score as _quality_score
 except ImportError:  # clip index is optional
     _load_clip_index = lambda broll_dir: {}
+    _fill_quality = lambda broll_dir, names=None: 0
+    _is_low_quality = lambda info: False
+    _quality_score = lambda info: 0.5
     _clip_relevance = lambda clip, keywords: 0
 
 
@@ -69,6 +74,7 @@ SAMPLES_PER_FRAME = SAMPLE_RATE // FPS  # 1470 samples per 30fps video frame
 
 MIN_CLIP_BYTES = 50_000
 MAX_INLINE_VIDEO_BYTES = 18 * 1024 * 1024
+VISION_MAX_CALLS = 4  # per script draft, across models and fallback paths
 VALID_CATEGORIES = ("cars", "police", "water", "heist", "city")
 VALID_MODES = ("auto", "news", "breakdown")
 
@@ -80,16 +86,16 @@ VALID_MODES = ("auto", "news", "breakdown")
 #   gemini-4-hydrogen = everyday Gemini 4 (has a free tier)
 # gemini-3.7-flash / gemini-3.5-flash are deprecated aliases (auto-routed to 3.8 / 3.6), so they are not listed.
 SCRIPT_MODELS = [
+    # Budget 300 CZK/month (Dec 2026): Hydrogen (free tier + $1.50/$7.50) and 3.8 Flash write the scripts;
+    # Carbon / Argon ($4/$20, no free tier) are only the very last fallback.
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-4-carbon",
     "gemini-4-argon",
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
 ]
-UTILITY_MODELS = [
+UTILITY_MODELS = [  # trends, facts, script review (QA), titles, legacy text
     "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 ]
 VISION_MODELS = SCRIPT_MODELS  # backwards-compatible name
@@ -124,8 +130,8 @@ CTA_CACHE_DIR = os.path.join(CONFIG_BASE_DIR, "assets", "cta")
 def is_billing_exhausted(err_text: str) -> bool:
     """402 / prepaid credits gone: account-wide, no model or retry can succeed -> stop immediately."""
     e = (err_text or "").lower()
-    if "prepayment" in e or "credits are depleted" in e:
-        return True
+    if "prepayment" in e or "credits are depleted" in e or "rozpocet vycerpan" in e:
+        return True  # (the last one = our own monthly budget guard in gemini_client)
     # A bare "402" can also be part of a timestamped file name, so require an API-style context.
     return bool(re.search(r"\b402\b", e)) and any(k in e for k in ("resource_exhausted", "payment", "credit", "billing"))
 
@@ -146,14 +152,12 @@ def is_model_unavailable_for_key(err_text: str) -> bool:
 
 
 def rank_models(discovered: list[str], priority: list[str]) -> list[str]:
-    """Order models: our priority list first (only those the key can see), then unknown newer gemini-4 models."""
+    """Order models: our priority list first (only those the key can see), unknown newer gemini-4 models last
+    (they may be expensive: the budget decides, not novelty)."""
     if not discovered:
         return list(priority)
     ordered = [m for m in priority if m in discovered]
-    extra_g4 = [d for d in discovered if d.lower().startswith("gemini-4") and d not in ordered]
-    # Unknown new Gemini 4 models go right after the known Gemini 4 ones, before any 3.x fallback.
-    n_g4 = sum(1 for m in ordered if m.lower().startswith("gemini-4"))
-    ordered[n_g4:n_g4] = extra_g4
+    ordered += [d for d in discovered if d.lower().startswith("gemini-4") and d not in ordered]
     return ordered or list(priority)
 
 TTS_MODELS = [
@@ -358,6 +362,8 @@ def discover_broll_clips(broll_dir: str, probe_all: bool = False) -> list[dict[s
         info = clip_index.get(entry.name) or {}
         if info.get("category") == "skip":
             continue  # cutscene / menu / black frame according to the index
+        if info.get("has_subtitles") and not info.get("sub_crop"):
+            continue  # dialogue subtitles that cannot be cropped away
         idx_cat = info.get("category")
         clips.append({
             "clip_path": str(entry),
@@ -366,12 +372,28 @@ def discover_broll_clips(broll_dir: str, probe_all: bool = False) -> list[dict[s
             "src_dur": dur,
             "desc": info.get("desc", ""),
             "keywords": info.get("keywords", []) or [],
+            "luma": info.get("luma"),
+            "sharp": info.get("sharp"),
+            "sub_crop": info.get("sub_crop") if info.get("has_subtitles") else None,
         })
 
     if not clips:
         raise VideoNarratorError(f"No valid B-roll MP4 clips (> {MIN_CLIP_BYTES} bytes) found in {broll_dir}")
 
     return clips
+
+
+def sub_crop_filter(frac: Any) -> str:
+    """ffmpeg prefix that cuts `frac` of the height off the bottom (burned-in game subtitles) and keeps 9:16:
+    the same fraction is taken from the sides, anchored at the top centre; the later scale zooms back up."""
+    try:
+        f = float(frac or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if f <= 0.0 or f > 0.3:
+        return ""
+    k = 1.0 - f
+    return f"crop=trunc(iw*{k:.4f}/2)*2:trunc(ih*{k:.4f}/2)*2:trunc(iw*{f / 2:.4f}):0,"
 
 
 def _preview_seconds(n_candidates: int) -> float:
@@ -581,8 +603,10 @@ def render_raw_montage(plan: list[dict[str, Any]], montage_raw_path: str) -> str
         filters.append(
             f"[{idx}:v]trim=duration={preview_dur:.3f},"
             f"setpts=PTS-STARTPTS,fps={FPS},"
-            f"scale=720:1280:force_original_aspect_ratio=increase,"
-            f"crop=720:1280,setsar=1,format=yuv420p[v{idx}]"
+            f"{sub_crop_filter(item.get('sub_crop'))}"
+            # 360p is plenty for Vision at media_resolution LOW (cheaper upload, fewer tokens)
+            f"scale=360:640:force_original_aspect_ratio=increase,"
+            f"crop=360:640,setsar=1,format=yuv420p[v{idx}]"
         )
         concat_labels.append(f"[v{idx}]")
 
@@ -628,12 +652,7 @@ def _extract_frame_strip(montage_raw_path: str, plan: list[dict[str, Any]], temp
 
 
 def _angle_text(angles: dict[str, str], angle: str | None, length_variant: str) -> str:
-    """Angle instructions; the countdown grows to a top 5 in the long variant (more beats to fill)."""
-    if angle == "top3" and length_variant == "long":
-        return (
-            "Countdown: FIVE quick tips or details. The hook promises that number 1 is the best one. Say 'Number 5', "
-            "'Number 4' ... 'Number 1' at the start of the beats that introduce them; the best one last."
-        )
+    """Angle instructions (top3 stays a top 3 in both lengths: 2-3 beats per point fill the long variant)."""
     return angles.get(angle, angle or "")
 
 
@@ -647,15 +666,28 @@ def _build_vision_prompt(
     learning_text: str | None = None,
     length_variant: str = "short",
     blocked_title_patterns: dict[str, str] | None = None,
+    revision_note: str = "",
 ) -> str:
     """Build the Viral Shorts Director Watch-Then-Narrate prompt."""
     spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
     windows_desc = "\n".join(
         f"- Candidate Clip {item['index']}: {item['raw_start']:.2f}s to {item['raw_end']:.2f}s"
         + (f"  (auto-tag hint: {item['desc']})" if item.get("desc") else "")
+        + ("  [LOW QUALITY: dark/blurry - never the final beat]" if _is_low_quality(item) else "")
         for item in plan
     )
     past_str = ", ".join(f'"{t}"' for t in recent_titles[-12:]) if recent_titles else "None"
+    try:
+        from trend_engine import load_tuning as _load_tuning
+        _notes = _load_tuning().get("script_notes", [])
+    except Exception:
+        _notes = []
+    notes_block = ("\nEDITOR NOTES (from the channel's daily review):\n" + "\n".join(f"- {n}" for n in _notes) + "\n"
+                   if _notes else "")
+    revision_block = notes_block
+    if revision_note:
+        revision_block += ("\nYOUR PREVIOUS DRAFT WAS REJECTED BY THE EDITOR. Fix exactly these problems this time:\n"
+                          + revision_note.strip() + "\n")
     blocked_line = ""
     if blocked_title_patterns:
         labels = [_PATTERN_LABELS.get(k, '"' + v + '"') for k, v in blocked_title_patterns.items()]
@@ -691,6 +723,10 @@ def _build_vision_prompt(
             f"ANGLE: {_angle_text(_ANGLES, topic.get('angle'), length_variant)}\n"
             f"VERIFIED FACTS you may state (from today's web search; state nothing else as fact):\n{facts_txt}\n"
             + (f"STRONGEST HOOK FACT: {topic.get('hook_fact')}\n" if topic.get("hook_fact") else "")
+            + ("Every tip / difference / mistake you state MUST be one of the VERIFIED FACTS above (reworded is fine);\n"
+               "never invent extra ones. Show each fact on the clip that illustrates it best.\n"
+               if topic.get("angle") in ("top3", "stop_doing", "gta5_vs_6") and facts else "")
+            + (_countdown_plan(length_variant) + "\n" if topic.get("angle") == "top3" else "")
             + "Build the whole Short around this topic. Pick the candidate clips that SHOW it best; reject the rest.\n"
             "If the clips cannot support the topic at all, stay as close to it as the footage allows - never describe\n"
             "things that are not on screen."
@@ -738,6 +774,7 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
    - Visual directive: "Watch the tires on this car very closely..."
 6. MIDDLE BEATS escalate the same topic, each tied to what is on screen in that clip.
 7. FINAL BEAT: the payoff - the most satisfying fact or tip of the Short, as one complete sentence (same word limit).
+   Its clip must be bright and sharp: never a clip marked LOW QUALITY.
    Do NOT write any call to action and never mention like/subscribe/comment: a fixed "like and subscribe"
    outro is added automatically after your last beat.
 8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds. It must add curiosity, not repeat the title
@@ -745,7 +782,7 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
 9. "description": 1-2 teaser sentences + a discussion question (no hashtags, do not repeat the script).
 10. "category" must be one of: "cars", "police", "water", "heist", "city".
 11. No stage directions, timestamps, brackets, markdown, emojis or hashtags in narration.
-
+{revision_block}
 Return ONLY valid JSON:
 {{
   "title": "Catchy title <= 55 chars",
@@ -1085,18 +1122,27 @@ def _call_vision_with_failover(
     candidate_count: int | None = None,
     min_selected: int = 8,
     max_selected: int = 10,
+    call_budget: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Execute Gemini Vision generation with model failover, retries, and timeout handling."""
+    """
+    Gemini Vision with model failover. Cost guards (budget 300 CZK/month): at most 2 attempts per model,
+    at most VISION_MAX_CALLS calls per script (shared by all fallback paths via `call_budget`), and an invalid
+    JSON answer is retried only once in total - a second invalid JSON stops (VideoNarratorError).
+    """
     candidate_models = models or _discover_vision_models(client)
     last_error: Exception | None = None
+    budget = call_budget if call_budget is not None else {"calls": 0, "json_errors": 0}
 
     for model_name in candidate_models:
         is_gemini4 = model_name.lower().startswith("gemini-4")
         # Gemini 4 models think before answering a ~60s video; 35s was too short and forced fallbacks.
         timeout_ms = 120000 if is_gemini4 else 60000
-        for attempt in range(1, 4):
+        for attempt in range(1, 3):
+            if budget["calls"] >= VISION_MAX_CALLS:
+                raise VideoNarratorError(f"limit {VISION_MAX_CALLS} Vision volani na scenar vycerpan: {last_error}")
             try:
-                print(f"      -> Vision analýza přes {model_name} (pokus {attempt}/3)...", flush=True)
+                print(f"      -> Vision analýza přes {model_name} (pokus {attempt}/2, "
+                      f"zaplacenych odpovedi {budget['calls']}/{VISION_MAX_CALLS})...", flush=True)
                 t_cfg = (
                     types.ThinkingConfig(thinking_level="LOW")
                     if is_gemini4
@@ -1106,6 +1152,7 @@ def _call_vision_with_failover(
                     response_mime_type="application/json",
                     temperature=0.7,
                     thinking_config=t_cfg,
+                    media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,
                     http_options=types.HttpOptions(timeout=timeout_ms),
                 )
                 try:
@@ -1120,6 +1167,7 @@ def _call_vision_with_failover(
                         fallback_cfg = types.GenerateContentConfig(
                             response_mime_type="application/json",
                             temperature=0.7,
+                            media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,
                             http_options=types.HttpOptions(timeout=timeout_ms),
                         )
                         res = client.models.generate_content(
@@ -1130,6 +1178,7 @@ def _call_vision_with_failover(
                     else:
                         raise
 
+                budget["calls"] += 1  # only answered (= billed) calls count; 503/429 are not billed
                 parsed = _parse_and_validate_vision_json(
                     getattr(res, "text", "") or "",
                     expected_count=expected_count,
@@ -1144,6 +1193,11 @@ def _call_vision_with_failover(
                 last_error = exc
                 print(f"      ⚠️ {model_name} selhal: {str(exc)[:140]}", flush=True)
                 err = str(exc).lower()
+                if isinstance(exc, ValueError):  # invalid / incomplete JSON (json.JSONDecodeError is a ValueError)
+                    budget["json_errors"] += 1
+                    if budget["json_errors"] > 1:
+                        raise VideoNarratorError(f"Vision vratil chybny JSON i po 1 opakovani: {str(exc)[:200]}")
+                    continue
                 if is_billing_exhausted(err):
                     raise BillingExhaustedError(f"Gemini kredit vycerpan (402) na {model_name}: {str(exc)[:200]}")
                 if is_model_unavailable_for_key(err):
@@ -1152,7 +1206,7 @@ def _call_vision_with_failover(
                 if "429" in err or "resource_exhausted" in err or "quota" in err:
                     time.sleep(min(4.0 * attempt, 8.0))
                 elif "503" in err or "unavailable" in err or "high demand" in err:
-                    time.sleep(1.5)
+                    time.sleep(4.0)
                 elif "504" in err or "deadline" in err or "timeout" in err or "timed out" in err:
                     time.sleep(1.5)
                 else:
@@ -1160,6 +1214,132 @@ def _call_vision_with_failover(
                     time.sleep(1.0)
 
     raise VideoNarratorError(f"Vision generation failed across models {candidate_models}: {last_error}")
+
+
+# ----------------------------------------------------------------------------- script review (before TTS/render)
+SCRIPT_REVIEW_MIN_SCORE = 7
+SCRIPT_REVIEW_RETRIES = 2  # at most 2 regenerations after the first draft (3 Vision calls worst case)
+
+REVIEW_PROMPT = """You are a strict YouTube Shorts editor. Rate this GTA 6 Short script BEFORE it is recorded.
+
+TOPIC: {topic}
+ANGLE: {angle}
+VERIFIED FACTS: {facts}
+TITLE: {title}
+ON-SCREEN HOOK TEXT: {hook_text}
+
+BEATS (each beat is spoken over one gameplay clip; "clip shows" comes from an independent auto-tagger,
+"writer saw" from the scriptwriter):
+{beats}
+
+Score 1-10 (10 = ready to publish). Judge mainly:
+1. ONE TOPIC: every beat serves the same single topic (no unrelated detours, no generic filler).
+2. HOOK DELIVERS: the title, hook text and first beat promise something, and the beats really deliver it
+   (e.g. "3 tips" -> three real, concrete tips; "GTA 5 vs 6" -> real differences).
+3. BEAT FITS CLIP: each narration matches what its clip shows (a beat about boats over a car clip is a mismatch).
+Also penalise vague claims, invented facts beyond the verified ones, and beats that repeat each other.
+
+Return ONLY JSON: {{"score": 7, "one_topic": true, "hook_delivers": true, "mismatched_beats": [3],
+"problems": ["short concrete fix instruction", "..."]}}"""
+
+_COUNTDOWN_WORDS = {3: ("number 3", "number three"), 2: ("number 2", "number two"), 1: ("number 1", "number one")}
+
+
+def countdown_problems(narrations: list[str]) -> list[str]:
+    """top3 rule: 'Number 3', 'Number 2', 'Number 1' all spoken, in order, 1-2 hook beats first,
+    2-3 beats per point (the final point runs to the end)."""
+    marks: dict[int, int] = {}
+    for i, n in enumerate(narrations):
+        t = re.sub(r"[^a-z0-9 ]", " ", (n or "").lower())
+        t = " ".join(t.split())
+        for num, words in _COUNTDOWN_WORDS.items():
+            if num not in marks and any(re.search(r"\b" + w + r"\b", t) for w in words):
+                marks[num] = i
+    missing = [k for k in (3, 2, 1) if k not in marks]
+    if missing:
+        return ["Countdown incomplete: the beats must literally say " +
+                ", ".join(f"'Number {k}'" for k in missing) + " (Number 3, Number 2 and Number 1 all spoken)."]
+    p3, p2, p1, n = marks[3], marks[2], marks[1], len(narrations)
+    if not p3 < p2 < p1:
+        return ["Countdown order must be Number 3 -> Number 2 -> Number 1."]
+    probs = []
+    if not 1 <= p3 <= 2:
+        probs.append(f"Use 1-2 hook beats before 'Number 3' (now {p3}).")
+    for name, length in (("3", p2 - p3), ("2", p1 - p2), ("1", n - p1)):
+        if not 2 <= length <= 3:
+            probs.append(f"Point Number {name} has {length} beat(s); every point needs 2-3 beats about that one point.")
+    return probs
+
+
+def _countdown_plan(length_variant: str) -> str:
+    spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
+    lo, hi = spec["beats"]
+    return (f"COUNTDOWN BEAT PLAN ({lo}-{hi} beats): 1-2 hook beats, then Number 3, Number 2, Number 1 with 2-3 beats "
+            f"each (say 'Number 3' / 'Number 2' / 'Number 1' at the start of the first beat of each point).")
+
+
+def review_script(
+    client: genai.Client | None,
+    vision_data: dict[str, Any],
+    plan: list[dict[str, Any]],
+    topic: dict[str, Any] | None,
+    category: str,
+) -> dict[str, Any]:
+    """Hard rules + one cheap UTILITY-model score. Returns {"ok", "score", "problems": [..]}."""
+    sel = vision_data.get("selected_indices") or []
+    segs = vision_data.get("segments") or []
+    chosen = [plan[i] for i in sel if 0 <= i < len(plan)]
+    narrations = [str(sg.get("narration", "")) for sg in segs]
+    hard: list[str] = []
+    angle = (topic or {}).get("angle") if isinstance(topic, dict) else None
+    if angle == "top3":
+        hard += countdown_problems(narrations)
+    if chosen and _is_low_quality(chosen[-1]):
+        hard.append(f"The final beat uses clip {sel[-1]}, which is dark or blurry. End on a bright, sharp clip "
+                    "(any clip not marked LOW QUALITY).")
+    if chosen:
+        n_unique = len({c["clip_name"] for c in chosen})
+        if n_unique < max(4, (len(chosen) + 1) // 2):
+            hard.append(f"Only {n_unique} different clips for {len(chosen)} beats - use more different clips.")
+
+    score, llm_probs = None, []
+    if client is not None and segs:
+        beats = "\n".join(
+            f"{i}. clip shows: {(chosen[i].get('desc') if i < len(chosen) else '') or '?'} | writer saw: "
+            f"{sg.get('visual_summary', '')} | narration: \"{sg.get('narration', '')}\""
+            for i, sg in enumerate(segs))
+        facts = (topic or {}).get("facts") if isinstance(topic, dict) else None
+        prompt = REVIEW_PROMPT.format(
+            topic=((topic or {}).get("topic") if isinstance(topic, dict) else None) or f"(free topic, {category} clips)",
+            angle=angle or "-", facts="; ".join(facts) if facts else "(none)",
+            title=vision_data.get("title", ""), hook_text=vision_data.get("hook_text", ""), beats=beats)
+        for model_name in UTILITY_MODELS[:2]:
+            try:
+                res = client.models.generate_content(
+                    model=model_name, contents=prompt,
+                    config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1,
+                                                       http_options=types.HttpOptions(timeout=90000)))
+                data = json.loads((getattr(res, "text", "") or "").strip())
+                score = max(1, min(10, int(round(float(data.get("score"))))))
+                llm_probs = [str(x).strip() for x in (data.get("problems") or []) if str(x).strip()][:5]
+                mism = [int(x) for x in (data.get("mismatched_beats") or []) if str(x).lstrip("-").isdigit()]
+                if mism:
+                    llm_probs.append("Narration does not match the clip in beat(s) " + ", ".join(map(str, mism[:6])) +
+                                     ": describe what those clips show or pick other clips.")
+                print(f"   [Kontrola] skore {score}/10 ({model_name})", flush=True)
+                break
+            except Exception as exc:
+                if is_billing_exhausted(str(exc)):
+                    raise BillingExhaustedError(f"Gemini kredit vycerpan (402) pri kontrole scenare: {str(exc)[:160]}")
+                print(f"   [Kontrola] {model_name} selhal: {str(exc)[:120]}", flush=True)
+    if score is None:
+        print("   [Kontrola] hodnoceni modelem nedostupne - plati jen pevna pravidla.", flush=True)
+    for h in hard:
+        print(f"   [Kontrola] pravidlo: {h}", flush=True)
+    ok = not hard and (score is None or score >= SCRIPT_REVIEW_MIN_SCORE)
+    return {"ok": ok, "score": score if score is not None else SCRIPT_REVIEW_MIN_SCORE,
+            "scored_by_model": score is not None,
+            "problems": hard + (llm_probs if (score or 10) < SCRIPT_REVIEW_MIN_SCORE else []), "hard": hard}
 
 
 def _upload_and_wait_active(client: genai.Client, video_path: str, timeout_sec: float = 60.0):
@@ -1195,6 +1375,7 @@ def analyze_video_with_gemini(
     learning_text: str | None = None,
     length_variant: str = "short",
     blocked_title_patterns: dict[str, str] | None = None,
+    revision_note: str = "",
 ) -> tuple[dict[str, Any], str]:
     """
     Have Gemini Vision watch `montage_raw_path` using:
@@ -1204,7 +1385,7 @@ def analyze_video_with_gemini(
     """
     prompt = _build_vision_prompt(plan, mode, category, recent_titles, target_clips=target_clips,
                                   topic=topic, learning_text=learning_text, length_variant=length_variant,
-                                  blocked_title_patterns=blocked_title_patterns)
+                                  blocked_title_patterns=blocked_title_patterns, revision_note=revision_note)
     spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
     candidate_count = len(plan)
     expected_count = min(target_clips, candidate_count)
@@ -1212,53 +1393,55 @@ def analyze_video_with_gemini(
     max_selected = min(target_clips, candidate_count)
     errors: list[str] = []
 
-    # Tier 1: Gemini Files API upload
-    uploaded_file = None
-    try:
-        uploaded_file = _upload_and_wait_active(client, montage_raw_path, timeout_sec=60.0)
+    call_budget = {"calls": 0, "json_errors": 0}
+
+    def _vision(builder):
         return _call_vision_with_failover(
             client,
-            contents_builder=lambda: [uploaded_file, prompt],
+            contents_builder=builder,
             expected_count=expected_count,
             fallback_category=category,
             candidate_count=candidate_count,
             min_selected=min_selected,
             max_selected=max_selected,
+            call_budget=call_budget,
         )
-    except Exception as exc:
-        if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
-            raise BillingExhaustedError(str(exc)[:300])
-        errors.append(f"files_upload: {exc}")
-    finally:
-        if uploaded_file is not None and getattr(uploaded_file, "name", None):
-            try:
-                client.files.delete(name=uploaded_file.name)
-            except Exception:
-                pass
 
-    # Tier 2: Inline video bytes (if under size limit)
-    try:
-        file_size = os.path.getsize(montage_raw_path)
-        if file_size <= MAX_INLINE_VIDEO_BYTES:
+    def _stop(exc: Exception) -> bool:
+        # billing / budget -> skip the slot; invalid JSON twice or call limit -> stop, more paths only cost money
+        return isinstance(exc, VideoNarratorError) and ("chybny JSON" in str(exc) or "Vision volani" in str(exc))
+
+    # Tier 1: inline video bytes (the 360p montage is a few MB; works with the free and the paid key alike)
+    file_size = os.path.getsize(montage_raw_path)
+    if file_size <= MAX_INLINE_VIDEO_BYTES:
+        try:
             with open(montage_raw_path, "rb") as fh:
                 video_bytes = fh.read()
-            return _call_vision_with_failover(
-                client,
-                contents_builder=lambda: [
-                    types.Part.from_bytes(data=video_bytes, mime_type="video/mp4"),
-                    prompt,
-                ],
-                expected_count=expected_count,
-                fallback_category=category,
-                candidate_count=candidate_count,
-                min_selected=min_selected,
-                max_selected=max_selected,
-            )
-        errors.append(f"inline_video: skipped ({file_size} bytes > {MAX_INLINE_VIDEO_BYTES})")
-    except Exception as exc:
-        if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
-            raise BillingExhaustedError(str(exc)[:300])
-        errors.append(f"inline_video: {exc}")
+            return _vision(lambda: [types.Part.from_bytes(data=video_bytes, mime_type="video/mp4"), prompt])
+        except Exception as exc:
+            if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
+                raise BillingExhaustedError(str(exc)[:300])
+            if _stop(exc):
+                raise
+            errors.append(f"inline_video: {exc}")
+    else:
+        # Tier 2: Files API upload, only for a montage too big to send inline
+        uploaded_file = None
+        try:
+            uploaded_file = _upload_and_wait_active(client, montage_raw_path, timeout_sec=60.0)
+            return _vision(lambda: [uploaded_file, prompt])
+        except Exception as exc:
+            if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
+                raise BillingExhaustedError(str(exc)[:300])
+            if _stop(exc):
+                raise
+            errors.append(f"files_upload: {exc}")
+        finally:
+            if uploaded_file is not None and getattr(uploaded_file, "name", None):
+                try:
+                    client.files.delete(name=uploaded_file.name)
+                except Exception:
+                    pass
 
     # Tier 3: Timestamped frame-strip fallback
     frame_records: list[tuple[int, str, float]] = []
@@ -1275,15 +1458,7 @@ def analyze_video_with_gemini(
             frame_parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
         frame_parts.append(prompt)
 
-        return _call_vision_with_failover(
-            client,
-            contents_builder=lambda: frame_parts,
-            expected_count=expected_count,
-            fallback_category=category,
-            candidate_count=candidate_count,
-            min_selected=min_selected,
-            max_selected=max_selected,
-        )
+        return _vision(lambda: frame_parts)
     except Exception as exc:
         if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
             raise BillingExhaustedError(str(exc)[:300])
@@ -1431,14 +1606,12 @@ def _trim_edge_silence(wav_path: str, keep_sec: float = 0.04) -> float:
     return probe_media_duration(wav_path)
 
 
-def _gemini_tts_bytes(client: genai.Client | None, text: str, voice: str = "Orion") -> bytes | None:
-    """Gemini TTS for one line. Returns raw audio bytes, or None (caller falls back to Edge-TTS)."""
+def _gemini_tts_bytes(client: Any, text: str, voice: str = "Orion", timeout_ms: int = 30000) -> bytes | None:
+    """Gemini TTS for one line (or the whole script). Returns raw audio bytes, or None (-> Edge-TTS)."""
     if client is None:
         return None
-    tts_client = genai.Client(
-        api_key=client._api_client.api_key if hasattr(client, "_api_client") else os.environ.get("GEMINI_API_KEY"),
-        http_options=types.HttpOptions(api_version="v1alpha", timeout=30000),
-    )
+    from gemini_client import make_client
+    tts_client = make_client(http_options=types.HttpOptions(api_version="v1alpha", timeout=timeout_ms))
     for model_name in TTS_MODELS:
         for attempt in range(1, 3):
             try:
@@ -1452,7 +1625,7 @@ def _gemini_tts_bytes(client: genai.Client | None, text: str, voice: str = "Orio
                                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
                             )
                         ),
-                        http_options=types.HttpOptions(timeout=30000),
+                        http_options=types.HttpOptions(timeout=timeout_ms),
                     ),
                 )
                 for cand in (res.candidates or []) if res else []:
@@ -1473,6 +1646,85 @@ def _gemini_tts_bytes(client: genai.Client | None, text: str, voice: str = "Orio
                     time.sleep(1.0)
                 break
     return None
+
+
+def synthesize_script_audio(
+    client: Any,
+    narrations: list[str],
+    temp_dir: str,
+    run_id: str,
+    voice: str = "Orion",
+) -> list[tuple[str, float]] | None:
+    """
+    ONE Gemini TTS call for the whole script (fewer requests: free-tier daily limits, budget), then split it
+    back into beats: Whisper word timestamps + script alignment find where each beat starts, the cut goes in
+    the pause between beats. Returns [(wav_path, duration)] per beat, or None -> caller uses per-beat TTS.
+    """
+    import difflib
+    texts = [re.sub(r"\s+", " ", n or "").strip() for n in narrations]
+    if not texts or not all(texts):
+        return None
+    audio = _gemini_tts_bytes(client, "\n".join(texts), voice, timeout_ms=150000)
+    if not audio:
+        return None
+    raw_path = os.path.join(temp_dir, f"{run_id}_script_raw.dat")
+    full_wav = os.path.join(temp_dir, f"{run_id}_script.wav")
+    out: list[tuple[str, float]] = []
+    try:
+        with open(raw_path, "wb") as fh:
+            fh.write(audio)
+        _normalize_audio_to_frame_aligned_wav(raw_path, full_wav)
+        from whisper_engine import _norm_word, get_whisper_model
+        w_segs, _ = get_whisper_model().transcribe(full_wav, word_timestamps=True, language="en")
+        words = [{"s": float(w.start), "e": float(w.end), "n": _norm_word(w.word)}
+                 for sg in w_segs for w in (sg.words or []) if _norm_word(w.word)]
+        toks = [(b, _norm_word(t)) for b, txt in enumerate(texts) for t in txt.split() if _norm_word(t)]
+        if not words or not toks:
+            return None
+        sm = difflib.SequenceMatcher(a=[t[1] for t in toks], b=[w["n"] for w in words], autojunk=False)
+        tok_to_word: dict[int, int] = {}
+        for blk in sm.get_matching_blocks():
+            for k in range(blk.size):
+                tok_to_word[blk.a + k] = blk.b + k
+        if len(tok_to_word) < 0.6 * len(toks):
+            print(f"      [TTS] zarovnani slabe ({len(tok_to_word)}/{len(toks)} slov) - TTS po beatech.", flush=True)
+            return None
+        # first whisper word of each beat (estimated from its first matched token)
+        starts: list[int] = []
+        for b in range(len(texts)):
+            idxs = [i for i, t in enumerate(toks) if t[0] == b]
+            matched = [(i, tok_to_word[i]) for i in idxs if i in tok_to_word]
+            if not matched:
+                print(f"      [TTS] beat {b} se nepodarilo najit v audiu - TTS po beatech.", flush=True)
+                return None
+            i0, w0 = matched[0]
+            starts.append(max(0, w0 - (i0 - idxs[0])))
+        if any(b <= a for a, b in zip(starts, starts[1:])):
+            return None
+        total = probe_media_duration(full_wav)
+        cuts = [0.0] + [(words[w - 1]["e"] + words[w]["s"]) / 2.0 if w > 0 else words[w]["s"] for w in starts[1:]] \
+            + [total]
+        for b in range(len(texts)):
+            seg_path = os.path.join(temp_dir, f"{run_id}_seg_{b:02d}.wav")
+            res = subprocess.run([FFMPEG_BIN, "-y", "-nostdin", "-i", full_wav, "-ss", f"{cuts[b]:.3f}",
+                                  "-to", f"{cuts[b + 1]:.3f}", "-ar", str(SAMPLE_RATE), "-ac", "1",
+                                  "-c:a", "pcm_s16le", seg_path], capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                return None
+            _normalize_audio_to_frame_aligned_wav(seg_path, seg_path + ".n.wav")
+            os.replace(seg_path + ".n.wav", seg_path)
+            out.append((seg_path, _trim_edge_silence(seg_path)))
+        print(f"      [TTS] cely scenar 1 volanim, rozdeleno na {len(out)} beatu.", flush=True)
+        return out
+    except Exception as exc:
+        print(f"      [TTS] jedno volani selhalo ({str(exc)[:120]}) - TTS po beatech.", flush=True)
+        return None
+    finally:
+        for pth in (raw_path, full_wav):
+            try:
+                os.remove(pth)
+            except OSError:
+                pass
 
 
 def synthesize_segment_audio(
@@ -1709,7 +1961,7 @@ def render_synced_video(segments: list[dict[str, Any]], synced_video_path: str) 
             f"[{idx}:v]setpts={speed_factor:.6f}*(PTS-STARTPTS),"
             f"fps={FPS},tpad=stop_mode=clone:stop_duration={pad_dur:.3f},"
             f"trim=start_frame=0:end_frame={target_frames},setpts=PTS-STARTPTS,"
-            f"{scale_crop},format=yuv420p"
+            f"{sub_crop_filter(seg.get('sub_crop'))}{scale_crop},format=yuv420p"
         )
         punch_at = int(round(target_frames * 0.55))
         if effect != "breakdown_slowmo" and target_dur >= PUNCH_IN_MIN_SEC and punch_at >= FPS:
@@ -1766,7 +2018,8 @@ def create_narrated_video_sequence(
     """
     os.makedirs(temp_dir, exist_ok=True)
     resolved_key = _load_api_key(api_key=api_key, broll_dir=broll_dir)
-    client = genai.Client(api_key=resolved_key)
+    from gemini_client import make_client
+    client = make_client(resolved_key)  # free key first, paid on 429, spend tracked in costs.json
 
     run_id = f"vn_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     montage_raw_path = os.path.join(temp_dir, f"{run_id}_montage_raw.mp4")
@@ -1825,21 +2078,49 @@ def create_narrated_video_sequence(
     # 2. Gemini Vision watches the assembled montage & writes 1:1 segmented script
     print("   [VN 3/5] 👁️ Nahrávám tiché video na Gemini Vision, AI ho sleduje a píše komentář...", flush=True)
     _, recent_titles, _ = _extract_recent_history(history)
-    vision_data, model_used = analyze_video_with_gemini(
-        client=client,
-        montage_raw_path=montage_raw_path,
-        plan=plan,
-        mode=effective_mode,
-        category=selected_category,
-        recent_titles=recent_titles,
-        temp_dir=temp_dir,
-        run_id=run_id,
-        target_clips=target_clips,
-        topic=topic,
-        learning_text=learning_text,
-        length_variant=length_variant,
-        blocked_title_patterns=recent_title_patterns(history),
-    )
+    # Brightness/sharpness for the candidates (newly harvested clips may not be measured yet; local ffmpeg, free).
+    if any(p_.get("luma") is None for p_ in plan):
+        _fill_quality(broll_dir, names=[p_["clip_name"] for p_ in plan])
+        q_idx = _load_clip_index(broll_dir) or {}
+        for p_ in plan:
+            q_ = q_idx.get(p_["clip_name"], {})
+            p_["luma"], p_["sharp"] = q_.get("luma"), q_.get("sharp")
+    blocked_patterns = recent_title_patterns(history)
+    # Script review BEFORE any TTS money is spent: score < 7 or a broken hard rule -> regenerate (max 2x),
+    # with the editor's problems fed back to the scriptwriter. The best draft wins if none passes.
+    best: tuple[Any, ...] | None = None
+    revision_note = ""
+    for attempt in range(1 + SCRIPT_REVIEW_RETRIES):
+        draft, draft_model = analyze_video_with_gemini(
+            client=client,
+            montage_raw_path=montage_raw_path,
+            plan=plan,
+            mode=effective_mode,
+            category=selected_category,
+            recent_titles=recent_titles,
+            temp_dir=temp_dir,
+            run_id=f"{run_id}_r{attempt}",
+            target_clips=target_clips,
+            topic=topic,
+            learning_text=learning_text,
+            length_variant=length_variant,
+            blocked_title_patterns=blocked_patterns,
+            revision_note=revision_note,
+        )
+        review = review_script(client, draft, plan, topic, selected_category)
+        rank = (review["ok"], not review["hard"], review["score"])
+        if best is None or rank > best[0]:
+            best = (rank, draft, draft_model, review)
+        if review["ok"]:
+            break
+        if attempt < SCRIPT_REVIEW_RETRIES:
+            print(f"   [Kontrola] scenar neprosel (pokus {attempt + 1}/{1 + SCRIPT_REVIEW_RETRIES}) - generuji znovu.",
+                  flush=True)
+            revision_note = "\n".join(f"- {p_}" for p_ in review["problems"]) or "- Make the script tighter."
+    _, vision_data, model_used, final_review = best
+    if not final_review["ok"]:
+        print(f"   [Kontrola] ani po {SCRIPT_REVIEW_RETRIES} opravach scenar neprosel; beru nejlepsi verzi "
+              f"(skore {final_review['score']}).", flush=True)
     vision_data["title"] = ensure_fresh_title(
         client, vision_data.get("title", ""), history,
         topic_hint=str((topic or {}).get("topic") or "") if isinstance(topic, dict) else "")
@@ -1854,25 +2135,44 @@ def create_narrated_video_sequence(
     if n_unique < min_unique:
         raise LowClipVarietyError(
             f"jen {n_unique} ruznych klipu na {len(chosen_plan)} beatu (minimum {min_unique}, rezim {effective_mode})")
+    # Last resort: the final beat is still on a dark / blurry clip -> best bright, sharp unused candidate
+    # (same category first). The payoff must never play over a black or smeared picture.
+    if chosen_plan and _is_low_quality(chosen_plan[-1]):
+        used_now = {c["clip_name"] for c in chosen_plan}
+        last_cat = chosen_plan[-1].get("category")
+        repl = sorted((c for c in plan if c["clip_name"] not in used_now and not _is_low_quality(c)),
+                      key=lambda c: (c.get("category") != last_cat, -_quality_score(c)))
+        if repl:
+            print(f"   [Konec] posledni beat byl na tmavem/rozmazanem klipu {chosen_plan[-1]['clip_name']} "
+                  f"-> {repl[0]['clip_name']}", flush=True)
+            chosen_plan[-1] = dict(repl[0])
 
     # 3. Synthesize TTS per segment, align cleanly to <= src_dur, and build frame-accurate timelines
     segments: list[dict[str, Any]] = []
     segment_wavs: list[str] = []
     timeline_cursor = 0.0
 
+    print(f"   [VN 4/5] 🗣️ Generuji dabing celeho scenare ({len(chosen_plan)} beatu, 1 TTS volani)...", flush=True)
+    script_audio = synthesize_script_audio(
+        client, [vision_data["segments"][i]["narration"] for i in range(len(chosen_plan))],
+        temp_dir, run_id, voice=voice)
+
     for idx, plan_item in enumerate(chosen_plan):
         v_seg = vision_data["segments"][idx]
-        print(f"   [VN 4/5] 🗣️ Generuji dabing pro segment {idx + 1}/{len(chosen_plan)}...", flush=True)
         raw_seg_path = os.path.join(temp_dir, f"{run_id}_seg_{idx:02d}_raw.dat")
         wav_seg_path = os.path.join(temp_dir, f"{run_id}_seg_{idx:02d}.wav")
 
-        seg_dur = synthesize_segment_audio(
-            client=client,
-            text=v_seg["narration"],
-            raw_out_path=raw_seg_path,
-            wav_out_path=wav_seg_path,
-            voice=voice,
-        )
+        if script_audio:
+            wav_seg_path, seg_dur = script_audio[idx]
+        else:
+            print(f"   [VN 4/5] 🗣️ Generuji dabing pro segment {idx + 1}/{len(chosen_plan)}...", flush=True)
+            seg_dur = synthesize_segment_audio(
+                client=client,
+                text=v_seg["narration"],
+                raw_out_path=raw_seg_path,
+                wav_out_path=wav_seg_path,
+                voice=voice,
+            )
         # Never cut speech. If the beat is longer than the clip: use the whole clip, then let
         # render_synced_video slow the picture down (<= 1.35x) / hold the last frame. Only a very long beat
         # gets a mild atempo (<= 1.12x) so the picture does not freeze for long.
@@ -1897,6 +2197,7 @@ def create_narrated_video_sequence(
             "src_dur": plan_item["src_dur"],
             "start_trim": plan_item["start_trim"],
             "effect": plan_item["effect"],
+            "sub_crop": plan_item.get("sub_crop"),
             "visual_summary": v_seg["visual_summary"],
             "narration": v_seg["narration"],
             "start_time": start_t,
@@ -1907,8 +2208,10 @@ def create_narrated_video_sequence(
 
     # Fixed like & subscribe outro on a fresh candidate clip (cached TTS, never written by the scriptwriter).
     cta_wav, cta_text, cta_dur = get_cta_audio(client, temp_dir, run_id, voice=voice, history=history)
-    used_names = {s_["clip_name"] for s_ in segments}
-    cta_clip = next((c for c in plan if c["clip_name"] not in used_names), chosen_plan[0])
+    # CTA over the best-looking clip of this video (brightest + sharpest), not the one that just played.
+    last_name = chosen_plan[-1]["clip_name"] if chosen_plan else ""
+    cta_pool = [c for c in chosen_plan if c["clip_name"] != last_name] or chosen_plan
+    cta_clip = max(cta_pool, key=_quality_score)
     segment_wavs.append(cta_wav)
     segments.append({
         "index": len(segments),
@@ -1917,6 +2220,7 @@ def create_narrated_video_sequence(
         "src_dur": cta_clip["src_dur"],
         "start_trim": 0.0,
         "effect": "zoom",
+        "sub_crop": cta_clip.get("sub_crop"),
         "visual_summary": "CTA outro",
         "narration": cta_text,
         "start_time": round(timeline_cursor, 6),
@@ -1955,5 +2259,8 @@ def create_narrated_video_sequence(
         "hook_line": segments[0]["narration"] if segments else "",
         "topic": topic,
         "length_variant": length_variant,
+        "review": {"ok": final_review["ok"], "score": final_review["score"],
+                   "scored_by_model": final_review.get("scored_by_model", False),
+                   "problems": final_review["problems"]},
         "cta_line": cta_text,
     }

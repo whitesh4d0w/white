@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": [
+      "Bash(/root/gta6_shorts_bot/ops/agent/tools.sh:*)",
+      "Bash(ops/agent/tools.sh:*)",
+      "Read(//root/gta6_shorts_bot/**)",
+      "Read(//root/gta6_auto_fixes/**)",
+      "Edit(//root/gta6_auto_fixes/**)",
+      "Write(//root/gta6_auto_fixes/**)",
+      "Edit(//root/gta6_shorts_bot/tuning.json)",
+      "Write(//root/gta6_shorts_bot/tuning.json)"
+    ],
+    "deny": [
+      "Read(//root/gta6_shorts_bot/.env)",
+      "Read(//root/gta6_shorts_bot/.env.*)",
+      "Read(//root/gta6_auto_fixes/.env)",
+      "Read(**/token*.json)",
+      "Read(**/client_secret*.json)",
+      "Read(**/credentials.json)",
+      "Edit(**/.env*)",
+      "Write(**/.env*)",
+      "WebFetch",
+      "WebSearch",
+      "Agent",
+      "NotebookEdit"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/root/gta6_shorts_bot/venv/bin/python3 /root/gta6_shorts_bot/ops/agent/guard.py"
+          }
+        ]
+      }
+    ]
+  }
+}
