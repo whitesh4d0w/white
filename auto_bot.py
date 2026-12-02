@@ -34,7 +34,13 @@ if BASE_DIR not in sys.path:
 from whisper_engine import transcribe_and_make_subtitles
 from sfx_engine import build_sfx_track
 from uploader import upload_short
-from video_narrator import VideoNarratorError, create_narrated_video_sequence
+from video_narrator import (
+    VISION_MODELS,
+    VideoNarratorError,
+    create_narrated_video_sequence,
+    is_model_unavailable_for_key,
+    rank_models,
+)
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
 BROLL_DIR = os.path.join(DOWNLOADS_DIR, "broll")
 MUSIC_DIR = os.path.join(BASE_DIR, "music")
@@ -64,11 +70,12 @@ SAFE_MUSIC_URL = "https://incompetech.com/music/royalty-free/mp3-royaltyfree/New
 SAFE_MUSIC_FILE = os.path.join(MUSIC_DIR, "track_01_newer_wave.mp3")
 
 TEXT_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
+    "gemini-4-carbon",
+    "gemini-4-argon",
     "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 TTS_MODELS = [
@@ -424,21 +431,8 @@ def get_available_text_models(client: genai.Client) -> list:
                     discovered.append(m_id)
     except Exception: pass
 
-    priority = [
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.5-flash",
-        "gemini-3.1-flash-lite",
-        "gemini-4-hydrogen",
-    ]
-    if not discovered:
-        return priority
-
-    sorted_models = [p for p in priority if p in discovered]
-    for d in discovered:
-        if d not in sorted_models:
-            sorted_models.append(d)
-    return sorted_models or priority
+    # Same best-first order as Vision (gemini-4-carbon -> argon -> hydrogen -> 3.x flash)
+    return rank_models(discovered, VISION_MODELS)
 
 def generate_scene_breakdown_script(client: genai.Client, scene_item: dict) -> dict:
     cat = scene_item.get("category", "city")
@@ -487,7 +481,7 @@ Output ONLY valid JSON:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         temperature=0.9,
-                        thinking_config=types.ThinkingConfig(thinking_level="LOW") if ("hydrogen" in model_name.lower() or "thinking" in model_name.lower()) else None,
+                        thinking_config=types.ThinkingConfig(thinking_level="LOW") if model_name.lower().startswith("gemini-4") else None,
                         http_options=types.HttpOptions(timeout=300000)
                     )
                 )
@@ -503,7 +497,7 @@ Output ONLY valid JSON:
                 return data
             except Exception as e:
                 err = str(e)
-                if "404" in err or "NOT_FOUND" in err:
+                if is_model_unavailable_for_key(err):
                     break
                 elif "503" in err or "UNAVAILABLE" in err:
                     print(f"   Model {model_name} je dočasně přetížen (503), čekám 15s... (pokus {attempt}/{MAX_ATTEMPTS})")
@@ -597,7 +591,7 @@ Output ONLY valid JSON with keys:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         temperature=1.0,
-                        thinking_config=types.ThinkingConfig(thinking_level="LOW") if ("hydrogen" in model_name.lower() or "thinking" in model_name.lower()) else None,
+                        thinking_config=types.ThinkingConfig(thinking_level="LOW") if model_name.lower().startswith("gemini-4") else None,
                         http_options=types.HttpOptions(timeout=300000)
                     )
                 )
@@ -612,7 +606,7 @@ Output ONLY valid JSON with keys:
                 return data
             except Exception as e:
                 err = str(e)
-                if "404" in err or "NOT_FOUND" in err:
+                if is_model_unavailable_for_key(err):
                     break
                 elif "503" in err or "UNAVAILABLE" in err:
                     print(f"   Model {model_name} je dočasně přetížen (503), čekám 15s... (pokus {attempt}/{MAX_ATTEMPTS})")
@@ -685,7 +679,7 @@ def generate_voiceover(text: str, output_audio: str, output_ass: str, voice: str
                         break
                 except Exception as e:
                     err = str(e)
-                    if "404" in err or "NOT_FOUND" in err:
+                    if is_model_unavailable_for_key(err):
                         break
                     elif "503" in err or "UNAVAILABLE" in err:
                         print(f"   Model {model_name} dočasně přetížen (503), čekám 15s... (pokus {attempt}/{MAX_TTS_ATTEMPTS})")

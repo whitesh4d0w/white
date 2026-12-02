@@ -71,6 +71,7 @@ def upload_short(video_path: str, title: str, description: str = None, privacy: 
     full_desc = (
         f"{teaser}\n\n"
         "🔔 Subscribe for daily GTA 6 leaks, secrets, and gameplay details!\n"
+        "👍 Like & subscribe for daily GTA 6 content!\n\n"
         f"#GTA6 #GrandTheftAuto #Gaming #RockstarGames{cat_hashtag} #Shorts\n\n"
         # Required by the CC BY 4.0 licence of the background track used by auto_bot.py
         'Music: "Newer Wave" Kevin MacLeod (incompetech.com)\n'

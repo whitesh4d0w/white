@@ -47,7 +47,7 @@ def transcribe_and_make_subtitles(
     max_words_per_chunk: int = 3,
     header_title: str = "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | SECRET DETAILS",
     hook_text: str = "",
-    show_cta: bool = False,
+    show_cta: bool = True,
 ) -> float:
     """
     Transcribes audio using faster-whisper and generates TOP-TIER kinetic karaoke ASS subtitles.
@@ -164,7 +164,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             dialogue_lines.append(f"Dialogue: 0,{st_str},{et_str},Default,,0,0,0,,{line_text}")
 
     # 4. Closing CTA badge on last 3.2 seconds
-    # Off by default: an end-screen CTA makes viewers swipe before the loop restarts.
     if show_cta and total_duration > 3.0:
         cta_start = max(0.0, total_duration - 3.2)
         cta_end = total_duration + 0.3

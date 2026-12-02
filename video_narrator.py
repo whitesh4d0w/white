@@ -71,16 +71,47 @@ MAX_INLINE_VIDEO_BYTES = 18 * 1024 * 1024
 VALID_CATEGORIES = ("cars", "police", "water", "heist", "city")
 VALID_MODES = ("auto", "news", "breakdown")
 
-# Active Gemini 4 Hydrogen & 3.x Vision models (avoid deprecated 2.0-flash / 2.5-flash)
+# Best model first, cheaper/weaker ones only as fallback.
+#   gemini-4-carbon   = strongest Gemini 4 (paid tier only)
+#   gemini-4-argon    = fast frontier Gemini 4 (paid tier only)
+#   gemini-4-hydrogen = everyday Gemini 4 (has a free tier)
+# gemini-3.7-flash / gemini-3.5-flash are deprecated aliases (auto-routed to 3.8 / 3.6), so they are not listed.
 VISION_MODELS = [
+    "gemini-4-carbon",
+    "gemini-4-argon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ]
+
+
+def is_model_unavailable_for_key(err_text: str) -> bool:
+    """
+    True when a model can never work with this API key (wrong tier, no billing, unknown model),
+    so failover should skip it immediately instead of burning retries and sleeps.
+    """
+    e = err_text.lower()
+    return (
+        "404" in e or "not_found" in e
+        or ("invalid_argument" in e and "model" in e)
+        or "403" in e or "permission_denied" in e
+        or "billing" in e or "free_tier" in e or "free tier" in e
+        or "limit: 0" in e or "limit 0" in e
+    )
+
+
+def rank_models(discovered: list[str], priority: list[str]) -> list[str]:
+    """Order models: our priority list first (only those the key can see), then unknown newer gemini-4 models."""
+    if not discovered:
+        return list(priority)
+    ordered = [m for m in priority if m in discovered]
+    extra_g4 = [d for d in discovered if d.lower().startswith("gemini-4") and d not in ordered]
+    # Unknown new Gemini 4 models go right after the known Gemini 4 ones, before any 3.x fallback.
+    n_g4 = sum(1 for m in ordered if m.lower().startswith("gemini-4"))
+    ordered[n_g4:n_g4] = extra_g4
+    return ordered or list(priority)
 
 TTS_MODELS = [
     "gemini-3.8-flash-tts",
@@ -299,7 +330,7 @@ def select_clip_sequence(
     clips: list[dict[str, Any]],
     mode: str = "auto",
     category: str | None = None,
-    target_clips: int = 10,
+    target_clips: int = 12,
     history: list[dict] | None = None,
     candidate_clips: int | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
@@ -521,7 +552,7 @@ def _build_vision_prompt(
     mode: str,
     category: str,
     recent_titles: list[str],
-    target_clips: int = 10,
+    target_clips: int = 12,
 ) -> str:
     """Build the Viral Shorts Director Watch-Then-Narrate prompt."""
     windows_desc = "\n".join(
@@ -530,7 +561,7 @@ def _build_vision_prompt(
     )
     past_str = ", ".join(f'"{t}"' for t in recent_titles[-12:]) if recent_titles else "None"
     n_candidates = len(plan)
-    min_sel = min(8, n_candidates)
+    min_sel = min(10, n_candidates)
     max_sel = min(target_clips, n_candidates)
 
     mode_guidance = (
@@ -569,16 +600,17 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
 2. ONE UNIFIED STORY (Hook -> Escalation -> Payoff). Never "First we see X... next we see Y...".
 3. CLIP SELECTION & REORDERING: pick and reorder ONLY {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices".
    The FIRST clip must be the most visually striking, action-in-progress shot (movement, explosion, chase, crash) - never a slow establishing shot.
-4. STRICT PACING: each "narration" is 5-9 words (one clip, no looping). Punchy, spoken English, no filler words.
+4. STRICT PACING: each "narration" is 6-10 words (one clip, no looping). Punchy, spoken English, no filler words.
+   Target total runtime: 32-42 seconds.
 5. BEAT 0 (the hook, spoken in the first 2 seconds) must be specific and concrete. Use ONE hook type:
    - Warning: "Stop doing this in GTA 6 police chases..."
    - Number/result first: "This heist paid out triple because of one choice..."
    - Contrarian: "GTA 6 quietly killed the old weapon wheel..."
    - Visual directive: "Watch the tires on this car very closely..."
 6. MIDDLE BEATS escalate the same topic, each tied to what is on screen in that clip.
-7. FINAL BEAT: deliver the payoff, then a line that flows naturally back into beat 0 so the Short loops seamlessly
-   (e.g. ending "...and that is exactly why" when the hook starts "Rockstar changed the wanted system").
-   Do NOT say "like", "subscribe", "comment" or "follow" anywhere in the narration.
+7. FINAL BEAT (may be up to 16 words): deliver the payoff in one short sentence, then ALWAYS end with a quick
+   call to action, e.g. "Like and subscribe for daily GTA 6 content!" or "Subscribe for a new GTA 6 secret every day!".
+   Vary the CTA wording. Do not mention like/subscribe in any other beat.
 8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds. It must add curiosity, not repeat the title
    (e.g. "COPS PIT YOU NOW", "FREE SUPERCAR?", "DON'T SKIP THIS").
 9. "description": 1-2 teaser sentences + a discussion question (no hashtags, do not repeat the script).
@@ -754,19 +786,12 @@ def _discover_vision_models(client: genai.Client) -> list[str]:
                 continue
             if any(skip in low for skip in ("tts", "embed", "imagen", "image", "audio", "veo")):
                 continue
-            if "hydrogen" in low or "flash" in low or "omni" in low:
+            if low.startswith("gemini-4") or "flash" in low:
                 discovered.append(m_id)
     except Exception:
         return list(VISION_MODELS)
 
-    if not discovered:
-        return list(VISION_MODELS)
-
-    ordered: list[str] = [p for p in VISION_MODELS if p in discovered]
-    for d in discovered:
-        if "hydrogen" in d.lower() and d not in ordered:
-            ordered.insert(0, d)
-    return ordered or list(VISION_MODELS)
+    return rank_models(discovered, VISION_MODELS)
 
 
 def _call_vision_with_failover(
@@ -784,20 +809,22 @@ def _call_vision_with_failover(
     last_error: Exception | None = None
 
     for model_name in candidate_models:
-        is_hydrogen = "hydrogen" in model_name.lower()
+        is_gemini4 = model_name.lower().startswith("gemini-4")
+        # Gemini 4 models think before answering a ~60s video; 35s was too short and forced fallbacks.
+        timeout_ms = 120000 if is_gemini4 else 60000
         for attempt in range(1, 4):
             try:
                 print(f"      -> Vision analýza přes {model_name} (pokus {attempt}/3)...", flush=True)
                 t_cfg = (
                     types.ThinkingConfig(thinking_level="LOW")
-                    if is_hydrogen
+                    if is_gemini4
                     else types.ThinkingConfig(thinking_budget=0)
                 )
                 config = types.GenerateContentConfig(
                     response_mime_type="application/json",
                     temperature=0.7,
                     thinking_config=t_cfg,
-                    http_options=types.HttpOptions(timeout=35000),
+                    http_options=types.HttpOptions(timeout=timeout_ms),
                 )
                 try:
                     res = client.models.generate_content(
@@ -811,7 +838,7 @@ def _call_vision_with_failover(
                         fallback_cfg = types.GenerateContentConfig(
                             response_mime_type="application/json",
                             temperature=0.7,
-                            http_options=types.HttpOptions(timeout=35000),
+                            http_options=types.HttpOptions(timeout=timeout_ms),
                         )
                         res = client.models.generate_content(
                             model=model_name,
@@ -835,7 +862,8 @@ def _call_vision_with_failover(
                 last_error = exc
                 print(f"      ⚠️ {model_name} selhal: {str(exc)[:140]}", flush=True)
                 err = str(exc).lower()
-                if "404" in err or "not_found" in err or ("invalid_argument" in err and "model" in err):
+                if is_model_unavailable_for_key(err):
+                    print(f"      -> {model_name} neni pro tento API klic dostupny, zkousim dalsi model.", flush=True)
                     break
                 if "429" in err or "resource_exhausted" in err or "quota" in err:
                     time.sleep(min(4.0 * attempt, 8.0))
@@ -878,7 +906,7 @@ def analyze_video_with_gemini(
     recent_titles: list[str],
     temp_dir: str,
     run_id: str,
-    target_clips: int = 10,
+    target_clips: int = 12,
 ) -> tuple[dict[str, Any], str]:
     """
     Have Gemini Vision watch `montage_raw_path` using:
@@ -889,7 +917,7 @@ def analyze_video_with_gemini(
     prompt = _build_vision_prompt(plan, mode, category, recent_titles, target_clips=target_clips)
     candidate_count = len(plan)
     expected_count = min(target_clips, candidate_count)
-    min_selected = min(8, candidate_count)
+    min_selected = min(10, candidate_count)
     max_selected = min(target_clips, candidate_count)
     errors: list[str] = []
 
@@ -1362,7 +1390,7 @@ def create_narrated_video_sequence(
     category: str | None = None,
     voice: str = "Orion",
     api_key: str | None = None,
-    target_clips: int = 10,
+    target_clips: int = 12,
 ) -> dict[str, Any]:
     """
     Execute the full Video-First (Watch-Then-Narrate) pipeline:
