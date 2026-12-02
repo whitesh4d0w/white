@@ -67,11 +67,17 @@ def upload_short(video_path: str, title: str, description: str = None, privacy: 
     cat_tag_list = CATEGORY_TAGS.get(cat_key, [])
     cat_hashtag = f" #{cat_key.capitalize()}" if cat_key else ""
 
-    teaser = description or "Are you ready for this massive GTA 6 gameplay overhaul? What feature are you most hyped for?"
+    teaser = description or ""
+    try:
+        # Drops CTA sentences (one CTA line below is enough) and any "leak" wording.
+        from video_narrator import clean_public_text
+        teaser = clean_public_text(teaser)
+    except Exception:
+        pass
+    teaser = teaser or "Which GTA 6 feature are you trying first?"
     full_desc = (
         f"{teaser}\n\n"
-        "🔔 Subscribe for daily GTA 6 leaks, secrets, and gameplay details!\n"
-        "👍 Like & subscribe for daily GTA 6 content!\n\n"
+        "👍 Like & subscribe for daily GTA 6 gameplay tips!\n\n"
         f"#GTA6 #GrandTheftAuto #Gaming #RockstarGames{cat_hashtag} #Shorts\n\n"
         # Required by the CC BY 4.0 licence of the background track used by auto_bot.py
         'Music: "Newer Wave" Kevin MacLeod (incompetech.com)\n'

@@ -38,6 +38,7 @@ from video_narrator import (
     UTILITY_MODELS,
     VISION_MODELS,
     BillingExhaustedError,
+    LowClipVarietyError,
     VideoNarratorError,
     create_narrated_video_sequence,
     is_model_unavailable_for_key,
@@ -94,7 +95,7 @@ except ImportError:
         {
             "title": "GTA 6 Lucia Ankle Monitor Secret",
             "category": "city",
-            "script": "You completely missed the real purpose behind Lucia's parole ankle monitor in GTA 6! Leaked gameplay confirms that instead of using broken bridges or military barricades like older Grand Theft Auto titles, Rockstar is using Lucia's legal tracking device as a natural map boundary. If you attempt to cross the county border into Port Gellhorn before completing the prologue, the monitor triggers an automatic three-star wanted level. Local sheriff deputies and highway patrol cruisers will immediately converge on your GPS signal with aggressive PIT maneuvers. Drop a like, subscribe for daily GTA 6 leaks, and tell me: do you prefer this realistic lore barrier over closed bridges?",
+            "script": "You completely missed the real purpose behind Lucia's parole ankle monitor in GTA 6! Gameplay shows that instead of using broken bridges or military barricades like older Grand Theft Auto titles, Rockstar is using Lucia's legal tracking device as a natural map boundary. If you attempt to cross the county border into Port Gellhorn before completing the prologue, the monitor triggers an automatic three-star wanted level. Local sheriff deputies and highway patrol cruisers will immediately converge on your GPS signal with aggressive PIT maneuvers. Drop a like, subscribe for daily GTA 6 tips, and tell me: do you prefer this realistic lore barrier over closed bridges?",
             "description": "Did Rockstar hide the ultimate map barrier right on Lucia's leg? Watch to see how the parole monitor works in GTA 6! What do you think? 👇"
         }
     ]
@@ -400,8 +401,8 @@ def get_offline_news_topic(history_titles):
         script = choice["script"]
     else:
         cta = random.choice([
-            "Drop a like, subscribe for daily GTA 6 leaks, and tell me:",
-            "Hit subscribe for more leaks, and let me know below:",
+            "Drop a like, subscribe for daily GTA 6 tips, and tell me:",
+            "Hit subscribe for more GTA 6 tips, and let me know below:",
             "Subscribe for daily GTA 6 secrets, and tell me in the comments:"
         ])
         script = f"{random.choice(choice['hooks'])} {' '.join(choice['facts'])} {cta} {choice['question']}"
@@ -414,7 +415,7 @@ def get_offline_breakdown_topic(history_titles):
     cta = random.choice([
         "Drop a like, subscribe for daily GTA 6 breakdowns, and tell me:",
         "Hit subscribe for more hidden details, and let me know below:",
-        "Subscribe for daily leaks, and tell me in the comments:"
+        "Subscribe for daily GTA 6 tips, and tell me in the comments:"
     ])
     script = f"{random.choice(choice['hooks'])} {' '.join(choice['facts'])} {cta} {choice['question']}"
     return {
@@ -1076,7 +1077,7 @@ def _run_legacy_fallback(mode: str, key: str, ts: int):
     title = data.get("title", "Insane GTA 6 Secret You Missed")
     category = data.get("category", "city")
     script = data.get("script", "")
-    description = data.get("description", "Insane GTA 6 details and leaks you missed! What do you think? 👇")
+    description = data.get("description", "Insane GTA 6 details you missed! What do you think? 👇")
     clip_name = data.get("clip_name")
 
     aud = os.path.join(TEMP_DIR, f"voice_{ts}.mp3")
@@ -1131,6 +1132,32 @@ def _release_run_lock(fh) -> None:
         pass
 
 
+OUTPUT_MAX_AGE_DAYS = 3
+
+
+def _purge_old_outputs(max_age_days: float = OUTPUT_MAX_AGE_DAYS) -> None:
+    """Delete rendered videos in output/ older than `max_age_days` (by mtime). Runs inside the run lock,
+    so a render in progress is never touched; symlinks and non-video files are left alone."""
+    cutoff = time.time() - max_age_days * 86400
+    removed, freed = 0, 0
+    try:
+        for entry in os.scandir(OUTPUT_DIR):
+            if not entry.name.lower().endswith(".mp4") or not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if st.st_mtime < cutoff:
+                try:
+                    os.remove(entry.path)
+                    removed += 1
+                    freed += st.st_size
+                except OSError as e:
+                    print(f"⚠️ Nelze smazat {entry.name}: {e}")
+    except FileNotFoundError:
+        return
+    if removed:
+        print(f"🧹 output/: smazano {removed} videi starsich nez {max_age_days:g} dny ({freed / 1e6:.0f} MB).")
+
+
 def run_cycle(
     schedule: str = None,
     privacy: str = "unlisted",
@@ -1164,6 +1191,7 @@ def _run_cycle_locked(
     print("=" * 60)
     # Local server time (the LXC runs in Europe/Prague) -> lets us check in cron.log that cron fires on time.
     print(f"Start: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} | slot: {schedule or '-'}")
+    _purge_old_outputs()
 
     key = os.environ.get("GEMINI_API_KEY")
     ts = int(time.time())
@@ -1221,7 +1249,7 @@ def _run_cycle_locked(
     temp_artifacts = []
     try:
         print("[1/4] Sestavuji tichý B-roll sestřih a spouštím Gemini Vision (Watch-Then-Narrate)...")
-        narrated = create_narrated_video_sequence(
+        narrate_kwargs = dict(
             broll_dir=BROLL_DIR,
             temp_dir=TEMP_DIR,
             mode=mode,
@@ -1232,6 +1260,13 @@ def _run_cycle_locked(
             learning_text=(learning or {}).get("text"),
             length_variant=length_variant,
         )
+        try:
+            narrated = create_narrated_video_sequence(**narrate_kwargs)
+        except LowClipVarietyError as var_err:
+            # One clip repeated over most beats flops (Car Damage, 15 views). One retry as a NEWS multicut.
+            print(f"⚠️ Malo ruznych klipu ({var_err}) - zkousim znovu v rezimu NEWS.")
+            narrate_kwargs["mode"] = "news"
+            narrated = create_narrated_video_sequence(**narrate_kwargs)
         length_variant = narrated.get("length_variant", length_variant)
         cta_line = narrated.get("cta_line", "")
         hook_text = narrated.get("hook_text", "")

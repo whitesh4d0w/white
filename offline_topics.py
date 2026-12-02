@@ -2,7 +2,7 @@ OFFLINE_NEWS_TOPICS = [
     {
         "title": "GTA 6 Lucia Ankle Monitor Secret",
         "category": "city",
-        "script": "You completely missed the real purpose behind Lucia's parole ankle monitor in GTA 6! Leaked gameplay confirms that instead of using broken bridges or military barricades like older Grand Theft Auto titles, Rockstar is using Lucia's legal tracking device as a natural map boundary. If you attempt to cross the county border into Port Gellhorn before completing the prologue, the monitor triggers an automatic three-star wanted level. Local sheriff deputies and highway patrol cruisers will immediately converge on your GPS signal with aggressive PIT maneuvers. Drop a like, subscribe for daily GTA 6 leaks, and tell me: do you prefer this realistic lore barrier over closed bridges?",
+        "script": "You completely missed the real purpose behind Lucia's parole ankle monitor in GTA 6! Gameplay shows that instead of using broken bridges or military barricades like older Grand Theft Auto titles, Rockstar is using Lucia's legal tracking device as a natural map boundary. If you attempt to cross the county border into Port Gellhorn before completing the prologue, the monitor triggers an automatic three-star wanted level. Local sheriff deputies and highway patrol cruisers will immediately converge on your GPS signal with aggressive PIT maneuvers. Drop a like, subscribe for daily GTA 6 tips, and tell me: do you prefer this realistic lore barrier over closed bridges?",
         "description": "Did Rockstar hide the ultimate map barrier right on Lucia's leg? Watch to see how the parole monitor works in GTA 6! What do you think? 👇"
     },
     {
@@ -14,7 +14,7 @@ OFFLINE_NEWS_TOPICS = [
     {
         "title": "GTA 6 Advanced Car Cockpit Interiors",
         "category": "cars",
-        "script": "The vehicle interior realism in GTA 6 is more advanced than dedicated racing simulators! Every single dashboard button, AC vent, and sun visor is fully interactive in first-person mode. Working LCD telemetry gauges show real-time GPS maps, radio stations, and realistic tachometer readouts. Pedestrians and passengers physically adjust their seat belts, tweak the climate dials, and check rear-view mirrors while driving. Even the steering wheel leather stitching and ambient LED cabin strips reflect light with accurate ray-traced bounces. Hit subscribe for daily leaks, and drop a comment: what car are you stealing the second you spawn into Vice City?",
+        "script": "The vehicle interior realism in GTA 6 is more advanced than dedicated racing simulators! Every single dashboard button, AC vent, and sun visor is fully interactive in first-person mode. Working LCD telemetry gauges show real-time GPS maps, radio stations, and realistic tachometer readouts. Pedestrians and passengers physically adjust their seat belts, tweak the climate dials, and check rear-view mirrors while driving. Even the steering wheel leather stitching and ambient LED cabin strips reflect light with accurate ray-traced bounces. Hit subscribe for daily GTA 6 tips, and drop a comment: what car are you stealing the second you spawn into Vice City?",
         "description": "The attention to detail in GTA 6 car cockpits is absurd. Are you driving in first-person? 👇"
     },
     {
@@ -32,13 +32,13 @@ OFFLINE_NEWS_TOPICS = [
     {
         "title": "GTA 6 Enterable Luxury Malls",
         "category": "city",
-        "script": "Vice City luxury shopping malls are completely enterable with zero loading screens in GTA 6! Rockstar pushed interior density to an unprecedented level. Multi-floor shopping plazas feature dozens of fully decorated boutique storefronts, working escalators, and polished marble floors that bounce realistic neon reflections. NPCs actively browse clothing racks, carry physical shopping bags, and eat at food court tables. If you pull a fire alarm or draw a weapon, security guards coordinate evacuations while stores pull down automatic steel riot shutters. Hit subscribe for daily leaks, and tell me: which store are you robbing first when Vice City opens up?",
+        "script": "Vice City luxury shopping malls are completely enterable with zero loading screens in GTA 6! Rockstar pushed interior density to an unprecedented level. Multi-floor shopping plazas feature dozens of fully decorated boutique storefronts, working escalators, and polished marble floors that bounce realistic neon reflections. NPCs actively browse clothing racks, carry physical shopping bags, and eat at food court tables. If you pull a fire alarm or draw a weapon, security guards coordinate evacuations while stores pull down automatic steel riot shutters. Hit subscribe for daily GTA 6 tips, and tell me: which store are you robbing first when Vice City opens up?",
         "description": "GTA 6 enterable interiors look more alive than any open-world game before. Did you spot the working escalators? 👇"
     },
     {
         "title": "GTA 6 Everglades Predator Ecosystem",
         "category": "water",
-        "script": "Exploring the Everglades in GTA 6 will be the most terrifying survival experience in gaming history! Rockstar built an independent predator AI ecosystem for the Florida marshlands. Giant alligators actively stalk airboats from beneath the murky water, waiting for you to step onto muddy banks. Airboat propeller wakes realistically displace lily pads and bend tall swamp reeds in real time. If you wander off the beaten path at night, territorial Florida panthers, venomous snakes, and feral wild boars create genuine horror gameplay. Drop a like, subscribe for daily GTA 6 leaks, and tell me: are you daring enough to explore the swamps at night?",
+        "script": "Exploring the Everglades in GTA 6 will be the most terrifying survival experience in gaming history! Rockstar built an independent predator AI ecosystem for the Florida marshlands. Giant alligators actively stalk airboats from beneath the murky water, waiting for you to step onto muddy banks. Airboat propeller wakes realistically displace lily pads and bend tall swamp reeds in real time. If you wander off the beaten path at night, territorial Florida panthers, venomous snakes, and feral wild boars create genuine horror gameplay. Drop a like, subscribe for daily GTA 6 tips, and tell me: are you daring enough to explore the swamps at night?",
         "description": "Rockstar's swamp simulation and predator AI in GTA 6 is terrifying. Did you spot the gator? 👇"
     },
     {
@@ -56,13 +56,13 @@ OFFLINE_NEWS_TOPICS = [
     {
         "title": "GTA 6 Next-Gen NPC Daily Routines",
         "category": "city",
-        "script": "NPCs in GTA 6 have complete twenty-four-hour daily routines with genuine emotions! Over one hundred unique pedestrian micro-behaviors bring Vice City to life. NPCs apply sunscreen on South Beach, walk unleashed dogs along boardwalks, argue with spouses outside motels, and record viral social media videos on smartphones. If you accidentally bump into someone, their reaction depends on their personality: nervous tourists will apologize, while aggressive gang members will pull concealed handguns or follow you down alleyways. Drop a like and subscribe for daily GTA 6 leaks, and tell me: will your console survive rendering this many intelligent NPCs?",
+        "script": "NPCs in GTA 6 have complete twenty-four-hour daily routines with genuine emotions! Over one hundred unique pedestrian micro-behaviors bring Vice City to life. NPCs apply sunscreen on South Beach, walk unleashed dogs along boardwalks, argue with spouses outside motels, and record viral social media videos on smartphones. If you accidentally bump into someone, their reaction depends on their personality: nervous tourists will apologize, while aggressive gang members will pull concealed handguns or follow you down alleyways. Drop a like and subscribe for daily GTA 6 tips, and tell me: will your console survive rendering this many intelligent NPCs?",
         "description": "Vice City Beach shows off the most dense open-world crowd simulation ever created. Are you ready? 👇"
     },
     {
         "title": "GTA 6 Vehicle Crash & Tire Physics",
         "category": "cars",
-        "script": "Vehicle crash physics and tire damage in GTA 6 make Gran Turismo look like an arcade game! Rockstar engineered a multi-layered vehicle soft-body deformation model. High-speed collisions crush engine blocks, crumple fenders realistically around wheels, and shatter laminated windshields into spiderweb fractures. Hard cornering burns multi-layered rubber marks into asphalt, while volumetric tire smoke lingers and disperses based on ambient wind direction. If a tire blows out at high speed, sparks shower the road and your rims carve deep physical grooves into the highway. Hit subscribe for more GTA 6 leaks, and drop a comment: what is your dream drift build for Vice City?",
+        "script": "Vehicle crash physics and tire damage in GTA 6 make Gran Turismo look like an arcade game! Rockstar engineered a multi-layered vehicle soft-body deformation model. High-speed collisions crush engine blocks, crumple fenders realistically around wheels, and shatter laminated windshields into spiderweb fractures. Hard cornering burns multi-layered rubber marks into asphalt, while volumetric tire smoke lingers and disperses based on ambient wind direction. If a tire blows out at high speed, sparks shower the road and your rims carve deep physical grooves into the highway. Hit subscribe for more GTA 6 tips, and drop a comment: what is your dream drift build for Vice City?",
         "description": "Car cockpit detail and crash physics in GTA 6 rivals dedicated racing simulators. What car are you driving first? 👇"
     },
     {

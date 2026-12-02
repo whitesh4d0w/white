@@ -171,6 +171,10 @@ class VideoNarratorError(RuntimeError):
     """Raised when Video-First assembly or Vision narration fails."""
 
 
+class LowClipVarietyError(VideoNarratorError):
+    """The chosen beats use too few different clips (repetitive picture) -> retry as a NEWS multicut."""
+
+
 class BillingExhaustedError(VideoNarratorError):
     """Gemini returned 402 (prepaid credits depleted). The cycle must skip the slot, not fall back."""
 
@@ -642,6 +646,7 @@ def _build_vision_prompt(
     topic: dict[str, Any] | None = None,
     learning_text: str | None = None,
     length_variant: str = "short",
+    blocked_title_patterns: dict[str, str] | None = None,
 ) -> str:
     """Build the Viral Shorts Director Watch-Then-Narrate prompt."""
     spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
@@ -651,6 +656,11 @@ def _build_vision_prompt(
         for item in plan
     )
     past_str = ", ".join(f'"{t}"' for t in recent_titles[-12:]) if recent_titles else "None"
+    blocked_line = ""
+    if blocked_title_patterns:
+        labels = [_PATTERN_LABELS.get(k, '"' + v + '"') for k, v in blocked_title_patterns.items()]
+        blocked_line = ("\n- BANNED right now (pattern used by one of the last 4 videos): " + "; ".join(labels) +
+                        ". Pick a different pattern.")
     n_candidates = len(plan)
     min_sel = min(spec["beats"][0], n_candidates)
     max_sel = min(target_clips, n_candidates)
@@ -709,7 +719,7 @@ TITLE RULES:
 - Vary the wording. Allowed patterns: "GTA 6's [System] Changes Everything!", "[Vice City / GTA 6]'s [Feature] Is Next Level!",
   "GTA 6 [System] Are Insane!", "Nobody Noticed This GTA 6 [System] Detail", "Do This Before Your First GTA 6 [Activity]",
   "GTA 6 Killed This GTA 5 [Feature]", "Stop Doing This In GTA 6 [Activity]", "3 GTA 6 [Topic] Tips You Need".
-- Must NOT repeat or closely resemble any recent title: [{past_str}].
+- Must NOT repeat or closely resemble any recent title: [{past_str}].{blocked_line}
 - <= 55 characters. No hashtags in the title.
 
 CRITICAL DIRECTOR & SCRIPTWRITER RULES:
@@ -768,6 +778,159 @@ def _clamp_title(title: str, max_len: int = 55) -> str:
         return clean
     truncated = clean[:max_len].rsplit(" ", 1)[0].strip()
     return truncated if len(truncated) >= 15 else clean[:max_len].strip()
+
+
+# Title "skeletons": the same pattern twice in a short window ("... Is Next Level!" on Dec 1 and 2,
+# "Nobody Noticed This..." in 4 of 7 dry runs) reads as spam.
+TITLE_PATTERN_WINDOW_H = 48
+TITLE_PATTERNS: list[tuple[str, str, str]] = [
+    # (id, regex on the normalized lower-case title, label shown to the scriptwriter)
+    ("changes_everything", r"\bchanges? everything\b", "... Changes Everything!"),
+    ("next_level", r"\bnext level\b", "... Is Next Level!"),
+    ("insane", r"\b(?:is|are) insane\b", "... Is/Are Insane!"),
+    ("unreal", r"\b(?:is|are) unreal\b", "... Is/Are Unreal!"),
+    # synonyms count as the same pattern ("Everyone Missed This ... Detail", "Details You Missed")
+    ("nobody_noticed", r"\b(?:nobody|no one|everyone|everybody|you|players?|most people)\s+(?:never\s+)?"
+                       r"(?:noticed|missed|spotted|saw|knew)\b|\bhidden\b.*\bdetails?\b|\bdetails?$", "Nobody Noticed / Everyone Missed This ..."),
+    ("do_this_before", r"^do this before\b", "Do This Before Your First ..."),
+    ("killed_this", r"\bkilled this\b", "GTA 6 Killed This GTA 5 ..."),
+    ("stop_doing", r"^stop doing\b", "Stop Doing This In ..."),
+    ("n_tips", r"^\d+\s.*\btips?\b", "N GTA 6 ... Tips You Need"),
+]
+_PATTERN_LABELS = {pid: label for pid, _, label in TITLE_PATTERNS}
+# Words that must never reach a public title or description (GTA 6 is out; "leak" invites takedowns and distrust).
+_BANNED_PUBLIC_RX = re.compile(r"\bleak(?:s|ed|ing)?\b", re.I)
+_CTA_RX = re.compile(r"\b(?:subscribe|like (?:and|&) sub|smash (?:that|the) like|hit (?:the )?like)", re.I)
+
+
+def _norm_title_text(title: str) -> str:
+    t = re.sub(r"#\w+", "", title or "").lower().replace("\u2019", "'")
+    return " ".join(re.sub(r"[^a-z0-9' ]+", " ", t).split())
+
+
+def title_pattern(title: str) -> str:
+    """Pattern id of a title; titles matching no known pattern fall back to their last two words."""
+    t = _norm_title_text(title)
+    for pid, rx, _ in TITLE_PATTERNS:
+        if re.search(rx, t):
+            return pid
+    words = t.split()
+    return ("tail:" + " ".join(words[-2:])) if len(words) >= 2 else ""
+
+
+TITLE_PATTERN_LAST_N = 4  # the pattern of any of the last 4 videos is banned (plus anything from the last 48 h)
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+
+
+def _output_render_titles(output_dir: str = OUTPUT_DIR) -> list[tuple[float, str]]:
+    """(time, title) of rendered Shorts in output/ (dry runs too: they never reach history.json)."""
+    out: list[tuple[float, str]] = []
+    try:
+        for entry in os.scandir(output_dir):
+            m = re.match(r"^Short_(.+)_(\d{9,11})\.mp4$", entry.name)
+            if m and entry.is_file(follow_symlinks=False):
+                out.append((float(m.group(2)), m.group(1).replace("_", " ")))
+    except OSError:
+        pass
+    return out
+
+
+def recent_title_patterns(history: list[dict] | None, hours: float = TITLE_PATTERN_WINDOW_H,
+                          last_n: int = TITLE_PATTERN_LAST_N, include_output: bool = True) -> dict[str, str]:
+    """{pattern_id: title} of the last `last_n` videos and of everything from the last `hours`.
+    Videos = history.json uploads + renders in output/ (deduplicated by pattern, newest wins)."""
+    items: list[tuple[float, str]] = []
+    for e in (history or []):
+        if isinstance(e, dict) and e.get("title"):
+            try:
+                items.append((float(e.get("time") or 0), str(e["title"])))
+            except (TypeError, ValueError):
+                items.append((0.0, str(e["title"])))
+    if include_output:
+        items.extend(_output_render_titles())
+    items.sort(key=lambda x: x[0])
+    # A published video is both in history and in output/ (same title, seconds apart): count it once.
+    dedup: list[tuple[float, str]] = []
+    for t, title in items:
+        key = _norm_title_text(title).replace("'", "")
+        if dedup and _norm_title_text(dedup[-1][1]).replace("'", "") == key and abs(t - dedup[-1][0]) < 3600:
+            continue
+        dedup.append((t, title))
+    now = time.time()
+    out: dict[str, str] = {}
+    for pos, (t, title) in enumerate(dedup):
+        if (now - t) / 3600.0 <= hours or pos >= len(dedup) - last_n:
+            pid = title_pattern(title)
+            if pid:
+                out[pid] = title
+    return out
+
+
+def clean_public_text(text: str) -> str:
+    """Description teaser: drop sentences with a CTA (the uploader adds one) and any 'leak' wording."""
+    parts = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", text or "").strip())
+    return " ".join(p_ for p_ in parts if p_ and not _CTA_RX.search(p_) and not _BANNED_PUBLIC_RX.search(p_)).strip()
+
+
+def _title_subject(title: str) -> str:
+    """'Vice City's Vehicle Lineup Is Next Level!' -> "Vice City's Vehicle Lineup" (best effort)."""
+    t = re.sub(r"[!?.]+$", "", (title or "").strip())
+    for rx in (r"\s+(?:is|are)\s+(?:next level|insane|unreal)$", r"\s+changes?\s+everything$",
+               r"^nobody noticed this\s+", r"^do this before your first\s+", r"^stop doing this in\s+",
+               r"\s+detail$"):
+        t = re.sub(rx, "", t, flags=re.I)
+    return t.strip() or "GTA 6"
+
+
+def _retitle_fallback(title: str, blocked: set[str]) -> str:
+    """Deterministic rewrite into a pattern that is not blocked (used when the cheap model rewrite fails)."""
+    subj = _title_subject(title)
+    plural = subj.lower().endswith("s") and not subj.lower().endswith("'s")
+    verb = "Are" if plural else "Is"
+    for cand in (f"{subj} Changes Everything!", f"{subj} {verb} Insane!", f"Nobody Noticed This {subj} Detail",
+                 f"{subj} {verb} Next Level!", f"{subj} {verb} Unreal!"):
+        if title_pattern(cand) not in blocked and len(cand) <= 55:
+            return cand
+    return title
+
+
+def ensure_fresh_title(client: genai.Client | None, title: str, history: list[dict] | None,
+                       topic_hint: str = "") -> str:
+    """
+    Title check: no 'leak' wording and no title pattern already used in the last 48 h.
+    A repeat is rewritten by a cheap UTILITY model (one short call), else deterministically.
+    """
+    clean = _BANNED_PUBLIC_RX.sub("Secret", title or "").strip()
+    used = recent_title_patterns(history)
+    blocked = set(used)
+    pid = title_pattern(clean)
+    if pid not in blocked:
+        return clean
+    print(f"   [Titulek] vzor '{pid}' uz byl v poslednich {TITLE_PATTERN_LAST_N} videich / {TITLE_PATTERN_WINDOW_H} h ('{used[pid]}') - prepisuji.", flush=True)
+    if client is not None:
+        blocked_txt = ", ".join(_PATTERN_LABELS.get(b, '"' + used[b] + '"') for b in sorted(blocked))
+        prompt = (
+            "Rewrite this YouTube Shorts title about GTA 6 gameplay. Keep the same subject and meaning.\n"
+            f"Title: {clean}\n" + (f"Video is about: {topic_hint}\n" if topic_hint else "") +
+            f"Do NOT use these title patterns (used by the last 4 videos): {blocked_txt}.\n"
+            "Other allowed patterns: \"Nobody Noticed This GTA 6 [System] Detail\", \"GTA 6 Killed This GTA 5 [Feature]\",\n"
+            "\"Stop Doing This In GTA 6 [Activity]\", \"3 GTA 6 [Topic] Tips You Need\", \"GTA 6's [System] Changes Everything!\".\n"
+            "<= 55 characters, no hashtags, no emojis, never the word leak. Answer with the title only."
+        )
+        for model_name in UTILITY_MODELS[:2]:
+            try:
+                res = client.models.generate_content(model=model_name, contents=prompt)
+                cand = _clamp_title((getattr(res, "text", "") or "").strip().splitlines()[0] if getattr(res, "text", "") else "")
+                if cand and title_pattern(cand) not in blocked and not _BANNED_PUBLIC_RX.search(cand) and "#" not in cand:
+                    print(f"   [Titulek] novy: '{cand}' ({model_name})", flush=True)
+                    return cand
+            except Exception as exc:
+                if is_billing_exhausted(str(exc)):
+                    break
+                print(f"   [Titulek] {model_name} selhal: {str(exc)[:100]}", flush=True)
+    new = _retitle_fallback(clean, blocked)
+    print(f"   [Titulek] novy (bez modelu): '{new}'", flush=True)
+    return new
 
 
 def _validate_selected_indices(
@@ -1031,6 +1194,7 @@ def analyze_video_with_gemini(
     topic: dict[str, Any] | None = None,
     learning_text: str | None = None,
     length_variant: str = "short",
+    blocked_title_patterns: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """
     Have Gemini Vision watch `montage_raw_path` using:
@@ -1039,7 +1203,8 @@ def analyze_video_with_gemini(
       3) Timestamped JPEG frame-strip fallback.
     """
     prompt = _build_vision_prompt(plan, mode, category, recent_titles, target_clips=target_clips,
-                                  topic=topic, learning_text=learning_text, length_variant=length_variant)
+                                  topic=topic, learning_text=learning_text, length_variant=length_variant,
+                                  blocked_title_patterns=blocked_title_patterns)
     spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
     candidate_count = len(plan)
     expected_count = min(target_clips, candidate_count)
@@ -1673,10 +1838,22 @@ def create_narrated_video_sequence(
         topic=topic,
         learning_text=learning_text,
         length_variant=length_variant,
+        blocked_title_patterns=recent_title_patterns(history),
     )
+    vision_data["title"] = ensure_fresh_title(
+        client, vision_data.get("title", ""), history,
+        topic_hint=str((topic or {}).get("topic") or "") if isinstance(topic, dict) else "")
+    vision_data["description"] = clean_public_text(vision_data.get("description", "")) or \
+        "Look closely at every GTA 6 detail in this clip! What caught your eye first?"
 
     selected_indices = vision_data.get("selected_indices") or list(range(min(target_clips, len(plan))))
     chosen_plan = [plan[i] for i in selected_indices]
+    # Guard (Car Damage, Dec 1: 8 beats on ONE clip, 15 views): never render a Short that is mostly one clip.
+    n_unique = len({p_["clip_name"] for p_ in chosen_plan})
+    min_unique = max(4, (len(chosen_plan) + 1) // 2)
+    if n_unique < min_unique:
+        raise LowClipVarietyError(
+            f"jen {n_unique} ruznych klipu na {len(chosen_plan)} beatu (minimum {min_unique}, rezim {effective_mode})")
 
     # 3. Synthesize TTS per segment, align cleanly to <= src_dur, and build frame-accurate timelines
     segments: list[dict[str, Any]] = []
