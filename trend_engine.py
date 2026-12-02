@@ -129,7 +129,13 @@ useful tips, money methods in story mode, vehicles, police/wanted behaviour, wil
 patches and official Rockstar news.
 
 EXCLUDE: story spoilers (endings, character deaths, plot twists), leaks, rumours, GTA Online cheats/exploits,
-anything you could not confirm in at least one source.
+anything you could not confirm in at least one source, and anything that is NOT in-game gameplay:
+real-world news, sales/records, studio or business news, real people's reactions, crime statistics, memes.
+
+The Short will be illustrated with GENERIC gameplay clips of one category (driving, police, combat, water,
+city streets) - NOT with footage of a specific location, menu, code or mission. Rate each topic with
+"visual_fit" 1-5: 5 = any clip of that category shows it well (e.g. police chase behaviour),
+1 = needs a specific spot/menu/screen we do not have (e.g. a keypad code, a patch notes list).
 
 Return 6-10 topics as JSON inside a ```json code block, exactly this shape:
 {{"topics": [{{
@@ -139,6 +145,7 @@ Return 6-10 topics as JSON inside a ```json code block, exactly this shape:
   "angle": "one of: {angles}",
   "category": "one of: cars, police, water, heist, city (which gameplay footage fits best)",
   "visual_keywords": ["3-6 words describing footage that would show it"],
+  "visual_fit": 4,
   "hours_old": 24
 }}]}}"""
 
@@ -191,6 +198,12 @@ def _clean_topic(t: dict[str, Any], sources: list[str]) -> dict[str, Any] | None
         hours = float(t.get("hours_old", 48))
     except Exception:
         hours = 48.0
+    try:
+        fit = int(float(t.get("visual_fit", 0)))
+    except Exception:
+        fit = 0
+    if fit < 3:
+        return None  # our generic footage could not show it -> voiceover would not match the picture
     return {
         "topic": name[:90],
         "facts": facts,
@@ -199,6 +212,7 @@ def _clean_topic(t: dict[str, Any], sources: list[str]) -> dict[str, Any] | None
         "category": cat,
         "visual_keywords": kws,
         "hours_old": hours,
+        "visual_fit": fit,
         "sources": sources[:5],
         "source": "trend",
     }
@@ -320,7 +334,11 @@ def choose_topic(
     for t in trends or []:
         if clip_counts.get(t["category"], 0) < min_clips or blocked(t, recent_topics_72):
             continue
+        fit = int(t.get("visual_fit", 0) or 0)
+        if fit < 3:
+            continue  # cached trends from before the visual_fit filter, or topics our clips can't show
         base = 6.0 if float(t.get("hours_old", 48)) <= 48 else 4.0  # trends win ~2/3 of picks with 6-10 trends
+        base *= fit / 5.0
         cands.append((base, t))
     for t in TOPIC_POOL:
         if clip_counts.get(t["category"], 0) < min_clips or blocked(t, recent_topics_7d):

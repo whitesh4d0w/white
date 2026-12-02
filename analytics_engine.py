@@ -145,8 +145,10 @@ def refresh_performance(history: list[dict] | None = None) -> dict[str, dict[str
 
 
 def _score(r: dict[str, Any]) -> float:
-    # reach (log views) x how much of the Short people actually watched
-    return math.log10(r.get("views", 0) + 10) * (0.5 + min(r.get("avg_view_pct", 0), 150) / 100.0)
+    # Reach (log views) x how much of the Short people watched. Shorts replays push "average % viewed" above 100 %
+    # on tiny videos (a few people looping), so it is capped at 100 and only scales the score by 0.6-1.0.
+    avp = min(max(r.get("avg_view_pct", 0.0), 0.0), 100.0)
+    return math.log10(r.get("views", 0) + 10) * (0.6 + 0.4 * avp / 100.0)
 
 
 def _age_hours(r: dict[str, Any]) -> float:
@@ -181,7 +183,7 @@ def summarize(perf: dict[str, dict[str, Any]], window_days: int = 30) -> dict[st
     def line(r: dict[str, Any]) -> str:
         clean_title = re.sub(r"#\w+", "", r["title"]).strip()
         bits = ['"' + clean_title + '"', f'{int(r["views"])} views',
-                f'{r["avg_view_pct"]:.0f}% avg viewed']
+                f'{min(r["avg_view_pct"], 100):.0f}%+ avg viewed' if r["avg_view_pct"] > 100 else f'{r["avg_view_pct"]:.0f}% avg viewed']
         if r.get("hook_line"):
             bits.append(f'hook: "{r["hook_line"]}"')
         if r.get("angle"):
