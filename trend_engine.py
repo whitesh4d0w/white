@@ -224,14 +224,15 @@ def fetch_trends(client, models: list[str] | None = None) -> list[dict[str, Any]
     """One grounded Gemini request. Returns [] on any failure (the pool is the fallback)."""
     from google.genai import types
     try:
-        from video_narrator import VISION_MODELS, is_model_unavailable_for_key
+        from video_narrator import UTILITY_MODELS, is_billing_exhausted, is_model_unavailable_for_key
     except Exception:
-        VISION_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+        UTILITY_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
         is_model_unavailable_for_key = lambda e: "404" in e or "403" in e
+        is_billing_exhausted = lambda e: "402" in e and "resource_exhausted" in e.lower()
     prompt = TREND_PROMPT.format(today=datetime.now(timezone.utc).strftime("%B %d, %Y"),
                                  angles=", ".join(ANGLES))
     unverified: list[dict[str, Any]] = []
-    for model in (models or VISION_MODELS):
+    for model in (models or UTILITY_MODELS):
         print(f"   [Trends] hledam trendy pres {model} (Google Search, muze trvat 1-5 min)...", flush=True)
         try:
             res = client.models.generate_content(
@@ -268,6 +269,9 @@ def fetch_trends(client, models: list[str] | None = None) -> list[dict[str, Any]
             print(f"   [Trends] {model}: odpoved bez zdroju z webu, zkousim dalsi model.")
         except Exception as e:
             msg = str(e)
+            if is_billing_exhausted(msg):
+                print("   [Trends] Gemini kredit vycerpan (402) - trendy preskakuji.")
+                break
             if is_model_unavailable_for_key(msg):
                 continue
             print(f"   [Trends] {model} selhal: {msg[:140]}")

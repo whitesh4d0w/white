@@ -77,20 +77,62 @@ MAX_INLINE_VIDEO_BYTES = 18 * 1024 * 1024
 VALID_CATEGORIES = ("cars", "police", "water", "heist", "city")
 VALID_MODES = ("auto", "news", "breakdown")
 
-# Best model first, cheaper/weaker ones only as fallback.
+# Model roles (decided 2026-12):
+#   SCRIPT_MODELS  = the Vision scriptwriter, the one step where quality pays off -> Carbon first.
+#   UTILITY_MODELS = everything else (trends, clip tagging, legacy text) -> Hydrogen first.
 #   gemini-4-carbon   = strongest Gemini 4 (paid tier only)
 #   gemini-4-argon    = fast frontier Gemini 4 (paid tier only)
 #   gemini-4-hydrogen = everyday Gemini 4 (has a free tier)
 # gemini-3.7-flash / gemini-3.5-flash are deprecated aliases (auto-routed to 3.8 / 3.6), so they are not listed.
-VISION_MODELS = [
+SCRIPT_MODELS = [
     "gemini-4-carbon",
     "gemini-4-argon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
 ]
+UTILITY_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+]
+VISION_MODELS = SCRIPT_MODELS  # backwards-compatible name
+
+# Short length variants. auto_bot alternates them (analytics_engine.choose_length_variant) and stores the
+# variant in history.json, so the analytics can learn which length works better.
+#   beats       = how many clips/beats the scriptwriter must pick (one clip per beat)
+#   words       = words per beat
+#   speech_sec  = target spoken runtime WITHOUT the fixed ~2.5 s CTA outro
+#   candidates  = clips shown to Vision, preview = seconds per candidate in the silent montage
+LENGTH_VARIANTS: dict[str, dict[str, Any]] = {
+    "short": {"beats": (8, 9), "words": "6-8", "speech_sec": "25-27", "candidates": 20, "preview": 2.0,
+              "total_label": "~30 s"},
+    # Gemini TTS speaks ~2.2 words/s: 12 beats x 8 words ~ 44 s + CTA ~ 47-50 s (8-11 words gave 61 s).
+    "long": {"beats": (11, 13), "words": "7-9", "speech_sec": "42-46", "candidates": 26, "preview": 1.6,
+             "total_label": "~50 s"},
+}
+
+# The CTA is never left to the scriptwriter (it got dropped or cut off). A fixed outro is appended to every
+# Short; its Gemini TTS audio is generated once per line and cached in assets/cta/ (costs nothing afterwards).
+CTA_LINES = [
+    "Like and subscribe for daily GTA 6 tips!",
+    "Subscribe for a new GTA 6 secret every day!",
+    "Hit like and subscribe for more GTA 6!",
+    "Like and subscribe so you don't miss the next one!",
+    "Subscribe for more GTA 6 tricks like this!",
+    "Drop a like and subscribe for daily GTA 6!",
+]
+CTA_CACHE_DIR = os.path.join(CONFIG_BASE_DIR, "assets", "cta")
+
+
+def is_billing_exhausted(err_text: str) -> bool:
+    """402 / prepaid credits gone: account-wide, no model or retry can succeed -> stop immediately."""
+    e = (err_text or "").lower()
+    if "prepayment" in e or "credits are depleted" in e:
+        return True
+    # A bare "402" can also be part of a timestamped file name, so require an API-style context.
+    return bool(re.search(r"\b402\b", e)) and any(k in e for k in ("resource_exhausted", "payment", "credit", "billing"))
 
 
 def is_model_unavailable_for_key(err_text: str) -> bool:
@@ -132,6 +174,10 @@ EDGE_FALLBACK_RATE = "+3%"
 
 class VideoNarratorError(RuntimeError):
     """Raised when Video-First assembly or Vision narration fails."""
+
+
+class BillingExhaustedError(VideoNarratorError):
+    """Gemini returned 402 (prepaid credits depleted). The cycle must skip the slot, not fall back."""
 
 
 def _load_api_key(api_key: str | None = None, broll_dir: str | None = None) -> str:
@@ -332,6 +378,15 @@ def discover_broll_clips(broll_dir: str, probe_all: bool = False) -> list[dict[s
     return clips
 
 
+def _preview_seconds(n_candidates: int) -> float:
+    """Seconds per candidate in the silent Vision montage (keeps the montage ~40 s for any candidate count)."""
+    if n_candidates > 22:
+        return 1.6
+    if n_candidates > 14:
+        return 2.0
+    return 3.0
+
+
 def _order_by_freshness(
     pool: list[dict[str, Any]],
     clip_recency: dict[str, int],
@@ -455,8 +510,11 @@ def select_clip_sequence(
         # Remaining supporting clips: same-category fresh clips first
         supp_source = [c for c in unique_pool if c["clip_name"] != hero["clip_name"]] or ordered_cat
 
-        for idx in range(len(plan), count):
-            chosen = supp_source[(idx - len(plan)) % len(supp_source)]
+        # The offset must be fixed before the loop: `idx - len(plan)` was always 0 because plan grows
+        # every iteration, so every supporting candidate used to be the same clip.
+        n_hero = len(plan)
+        for idx in range(n_hero, count):
+            chosen = supp_source[(idx - n_hero) % len(supp_source)]
             occ = sum(1 for p in plan if p["clip_name"] == chosen["clip_name"])
             if occ == 0:
                 trim_start = 0.0
@@ -496,7 +554,7 @@ def select_clip_sequence(
 
     # Assign raw montage preview durations (2.0s when >14 candidates, else 3.0s)
     cursor = 0.0
-    per_clip_preview = 2.0 if len(plan) > 14 else 3.0
+    per_clip_preview = _preview_seconds(len(plan))
     for idx, item in enumerate(plan):
         avail = max(1.0, item["src_dur"] - item["start_trim"])
         preview_dur = round(min(per_clip_preview, avail), 3)
@@ -573,6 +631,16 @@ def _extract_frame_strip(montage_raw_path: str, plan: list[dict[str, Any]], temp
     return frames
 
 
+def _angle_text(angles: dict[str, str], angle: str | None, length_variant: str) -> str:
+    """Angle instructions; the countdown grows to a top 5 in the long variant (more beats to fill)."""
+    if angle == "top3" and length_variant == "long":
+        return (
+            "Countdown: FIVE quick tips or details. The hook promises that number 1 is the best one. Say 'Number 5', "
+            "'Number 4' ... 'Number 1' at the start of the beats that introduce them; the best one last."
+        )
+    return angles.get(angle, angle or "")
+
+
 def _build_vision_prompt(
     plan: list[dict[str, Any]],
     mode: str,
@@ -581,8 +649,10 @@ def _build_vision_prompt(
     target_clips: int = 10,
     topic: dict[str, Any] | None = None,
     learning_text: str | None = None,
+    length_variant: str = "short",
 ) -> str:
     """Build the Viral Shorts Director Watch-Then-Narrate prompt."""
+    spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
     windows_desc = "\n".join(
         f"- Candidate Clip {item['index']}: {item['raw_start']:.2f}s to {item['raw_end']:.2f}s"
         + (f"  (auto-tag hint: {item['desc']})" if item.get("desc") else "")
@@ -590,7 +660,7 @@ def _build_vision_prompt(
     )
     past_str = ", ".join(f'"{t}"' for t in recent_titles[-12:]) if recent_titles else "None"
     n_candidates = len(plan)
-    min_sel = min(8, n_candidates)
+    min_sel = min(spec["beats"][0], n_candidates)
     max_sel = min(target_clips, n_candidates)
 
     mode_guidance = (
@@ -616,7 +686,7 @@ def _build_vision_prompt(
         facts_txt = "\n".join(f"  - {f}" for f in facts) if facts else "  (none - describe only what the clips show)"
         topic_block = (
             f"TOPIC FOR THIS SHORT ({'trending now' if topic.get('source') == 'trend' else 'evergreen'}): {topic.get('topic')}\n"
-            f"ANGLE: {_ANGLES.get(topic.get('angle'), topic.get('angle', ''))}\n"
+            f"ANGLE: {_angle_text(_ANGLES, topic.get('angle'), length_variant)}\n"
             f"VERIFIED FACTS you may state (from today's web search; state nothing else as fact):\n{facts_txt}\n"
             + (f"STRONGEST HOOK FACT: {topic.get('hook_fact')}\n" if topic.get("hook_fact") else "")
             + "Build the whole Short around this topic. Pick the candidate clips that SHOW it best; reject the rest.\n"
@@ -655,9 +725,9 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
 2. ONE UNIFIED STORY (Hook -> Escalation -> Payoff). Never "First we see X... next we see Y...".
 3. CLIP SELECTION & REORDERING: pick and reorder ONLY {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices".
    The FIRST clip must be the most visually striking, action-in-progress shot (movement, explosion, chase, crash) - never a slow establishing shot.
-4. STRICT PACING: each "narration" is 6-9 words (one clip, no looping). Punchy, spoken English, no filler words.
-   Target total runtime: 28-35 seconds. EVERY beat must add a NEW piece of information - no filler, no repeating
-   the hook in other words. Viewers leave gradually when the middle has nothing new.
+4. STRICT PACING: each "narration" is {spec['words']} words (one clip, no looping). Punchy, spoken English, no filler words.
+   Target spoken runtime: {spec['speech_sec']} seconds ({min_sel}-{max_sel} beats). EVERY beat must add a NEW piece of
+   information - no filler, no repeating the hook in other words. Viewers leave gradually when the middle has nothing new.
 5. BEAT 0 (the hook, spoken in the first 2 seconds) must be specific and concrete. Use ONE hook type:
    - GTA 5 vs 6 (best on this channel): "In GTA 5 you carried 20 guns. Not anymore..."
    - Warning: "Stop doing this in GTA 6 police chases..."
@@ -665,9 +735,9 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
    - Contrarian: "GTA 6 quietly killed the old weapon wheel..."
    - Visual directive: "Watch the tires on this car very closely..."
 6. MIDDLE BEATS escalate the same topic, each tied to what is on screen in that clip.
-7. FINAL BEAT (may be up to 16 words): deliver the payoff in one short sentence, then ALWAYS end with a quick
-   call to action, e.g. "Like and subscribe for daily GTA 6 content!" or "Subscribe for a new GTA 6 secret every day!".
-   Vary the CTA wording. Do not mention like/subscribe in any other beat.
+7. FINAL BEAT: the payoff - the most satisfying fact or tip of the Short, as one complete sentence (same word limit).
+   Do NOT write any call to action and never mention like/subscribe/comment: a fixed "like and subscribe"
+   outro is added automatically after your last beat.
 8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds. It must add curiosity, not repeat the title
    (e.g. "COPS PIT YOU NOW", "FREE SUPERCAR?", "DON'T SKIP THIS").
 9. "description": 1-2 teaser sentences + a discussion question (no hashtags, do not repeat the script).
@@ -919,6 +989,8 @@ def _call_vision_with_failover(
                 last_error = exc
                 print(f"      ⚠️ {model_name} selhal: {str(exc)[:140]}", flush=True)
                 err = str(exc).lower()
+                if is_billing_exhausted(err):
+                    raise BillingExhaustedError(f"Gemini kredit vycerpan (402) na {model_name}: {str(exc)[:200]}")
                 if is_model_unavailable_for_key(err):
                     print(f"      -> {model_name} neni pro tento API klic dostupny, zkousim dalsi model.", flush=True)
                     break
@@ -966,6 +1038,7 @@ def analyze_video_with_gemini(
     target_clips: int = 10,
     topic: dict[str, Any] | None = None,
     learning_text: str | None = None,
+    length_variant: str = "short",
 ) -> tuple[dict[str, Any], str]:
     """
     Have Gemini Vision watch `montage_raw_path` using:
@@ -974,10 +1047,11 @@ def analyze_video_with_gemini(
       3) Timestamped JPEG frame-strip fallback.
     """
     prompt = _build_vision_prompt(plan, mode, category, recent_titles, target_clips=target_clips,
-                                  topic=topic, learning_text=learning_text)
+                                  topic=topic, learning_text=learning_text, length_variant=length_variant)
+    spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
     candidate_count = len(plan)
     expected_count = min(target_clips, candidate_count)
-    min_selected = min(8, candidate_count)
+    min_selected = min(spec["beats"][0], candidate_count)
     max_selected = min(target_clips, candidate_count)
     errors: list[str] = []
 
@@ -995,6 +1069,8 @@ def analyze_video_with_gemini(
             max_selected=max_selected,
         )
     except Exception as exc:
+        if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
+            raise BillingExhaustedError(str(exc)[:300])
         errors.append(f"files_upload: {exc}")
     finally:
         if uploaded_file is not None and getattr(uploaded_file, "name", None):
@@ -1023,6 +1099,8 @@ def analyze_video_with_gemini(
             )
         errors.append(f"inline_video: skipped ({file_size} bytes > {MAX_INLINE_VIDEO_BYTES})")
     except Exception as exc:
+        if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
+            raise BillingExhaustedError(str(exc)[:300])
         errors.append(f"inline_video: {exc}")
 
     # Tier 3: Timestamped frame-strip fallback
@@ -1050,6 +1128,8 @@ def analyze_video_with_gemini(
             max_selected=max_selected,
         )
     except Exception as exc:
+        if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
+            raise BillingExhaustedError(str(exc)[:300])
         errors.append(f"frame_strip: {exc}")
     finally:
         for _, jpg_path, _ in frame_records:
@@ -1194,6 +1274,50 @@ def _trim_edge_silence(wav_path: str, keep_sec: float = 0.04) -> float:
     return probe_media_duration(wav_path)
 
 
+def _gemini_tts_bytes(client: genai.Client | None, text: str, voice: str = "Orion") -> bytes | None:
+    """Gemini TTS for one line. Returns raw audio bytes, or None (caller falls back to Edge-TTS)."""
+    if client is None:
+        return None
+    tts_client = genai.Client(
+        api_key=client._api_client.api_key if hasattr(client, "_api_client") else os.environ.get("GEMINI_API_KEY"),
+        http_options=types.HttpOptions(api_version="v1alpha", timeout=30000),
+    )
+    for model_name in TTS_MODELS:
+        for attempt in range(1, 3):
+            try:
+                res = tts_client.models.generate_content(
+                    model=model_name,
+                    contents=text,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+                            )
+                        ),
+                        http_options=types.HttpOptions(timeout=30000),
+                    ),
+                )
+                for cand in (res.candidates or []) if res else []:
+                    if not cand.content or not cand.content.parts:
+                        continue
+                    for part in cand.content.parts:
+                        if part.inline_data and part.inline_data.data:
+                            return part.inline_data.data
+                break  # answered without audio: try the next model
+            except Exception as exc:
+                err = str(exc).lower()
+                if is_billing_exhausted(err):
+                    return None  # no TTS model can work now -> Edge-TTS
+                if "429" in err or "resource_exhausted" in err:
+                    time.sleep(2.0 * attempt)
+                    continue
+                if "503" in err or "unavailable" in err:
+                    time.sleep(1.0)
+                break
+    return None
+
+
 def synthesize_segment_audio(
     client: genai.Client | None,
     text: str,
@@ -1202,55 +1326,7 @@ def synthesize_segment_audio(
     voice: str = "Orion",
 ) -> float:
     """Synthesize TTS for one segment (Gemini TTS with Edge-TTS fallback) and normalize to WAV."""
-    audio_bytes: bytes | None = None
-
-    if client is not None:
-        tts_client = genai.Client(
-            api_key=client._api_client.api_key if hasattr(client, "_api_client") else os.environ.get("GEMINI_API_KEY"),
-            http_options=types.HttpOptions(api_version="v1alpha", timeout=30000),
-        )
-        for model_name in TTS_MODELS:
-            for attempt in range(1, 3):
-                try:
-                    res = tts_client.models.generate_content(
-                        model=model_name,
-                        contents=text,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            speech_config=types.SpeechConfig(
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
-                                )
-                            ),
-                            http_options=types.HttpOptions(timeout=30000),
-                        ),
-                    )
-                    if res and res.candidates:
-                        for cand in res.candidates:
-                            if not cand.content or not cand.content.parts:
-                                continue
-                            for part in cand.content.parts:
-                                if part.inline_data and part.inline_data.data:
-                                    audio_bytes = part.inline_data.data
-                                    break
-                            if audio_bytes:
-                                break
-                    if audio_bytes:
-                        break
-                except Exception as exc:
-                    err = str(exc).lower()
-                    if "404" in err or "not_found" in err:
-                        break
-                    if "429" in err or "resource_exhausted" in err:
-                        time.sleep(2.0 * attempt)
-                    elif "503" in err or "unavailable" in err:
-                        time.sleep(1.0)
-                        break
-                    else:
-                        break
-            if audio_bytes:
-                break
-
+    audio_bytes = _gemini_tts_bytes(client, text, voice)
     if audio_bytes:
         with open(raw_out_path, "wb") as fh:
             fh.write(audio_bytes)
@@ -1268,7 +1344,55 @@ def synthesize_segment_audio(
                 pass
 
 
-def _fit_wav_to_max_duration(wav_path: str, max_dur: float, max_tempo: float = 1.15) -> float:
+def get_cta_audio(
+    client: genai.Client | None,
+    temp_dir: str,
+    run_id: str,
+    voice: str = "Orion",
+    history: list[dict] | None = None,
+) -> tuple[str, str, float]:
+    """
+    Fixed like & subscribe outro: (wav_path, text, duration).
+    Gemini TTS audio is cached per line in assets/cta/, so after the first few runs it costs nothing.
+    Avoids the line used by the previous Short. Edge-TTS fallback audio is used once and never cached
+    (it is a different voice).
+    """
+    last_cta = ""
+    for e in reversed(history or []):
+        if isinstance(e, dict) and e.get("cta_line"):
+            last_cta = str(e["cta_line"])
+            break
+    lines = [l for l in CTA_LINES if l != last_cta] or list(CTA_LINES)
+    text = random.choice(lines)
+    os.makedirs(CTA_CACHE_DIR, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:48]
+    cached = os.path.join(CTA_CACHE_DIR, f"{voice.lower()}_{slug}.wav")
+    if os.path.isfile(cached) and os.path.getsize(cached) > 1000:
+        return cached, text, probe_media_duration(cached)
+
+    raw_path = os.path.join(temp_dir, f"{run_id}_cta_raw.dat")
+    audio_bytes = _gemini_tts_bytes(client, text, voice)
+    if audio_bytes:
+        with open(raw_path, "wb") as fh:
+            fh.write(audio_bytes)
+        out_path = cached
+    else:
+        _synthesize_edge_tts(text, raw_path)
+        out_path = os.path.join(temp_dir, f"{run_id}_cta.wav")
+    try:
+        _normalize_audio_to_frame_aligned_wav(raw_path, out_path)
+        dur = _trim_edge_silence(out_path)
+    finally:
+        if os.path.exists(raw_path):
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
+    return out_path, text, dur
+
+
+def _fit_wav_to_max_duration(wav_path: str, max_dur: float, max_tempo: float = 1.15,
+                             hard_clamp: bool = True) -> float:
     """
     Ensure a frame-aligned 44.1 kHz mono WAV fits within `max_dur` without clip looping.
     Applies mild `atempo` (up to `max_tempo`) first, then frame-aligned clamping if still over.
@@ -1304,7 +1428,7 @@ def _fit_wav_to_max_duration(wav_path: str, max_dur: float, max_tempo: float = 1
             except OSError:
                 pass
 
-    if cur_dur <= aligned_max_dur:
+    if cur_dur <= aligned_max_dur or not hard_clamp:
         return cur_dur
 
     # Step 2: Hard frame-aligned clamp (with gentle 25ms fade-out) so seg_dur <= src_dur is guaranteed
@@ -1350,6 +1474,15 @@ def concatenate_wav_segments(segment_wavs: list[str], combined_wav_path: str) ->
 
     total_samples = len(all_frames) // 2
     return total_samples / float(SAMPLE_RATE)
+
+
+PUNCH_IN_MIN_SEC = 3.4   # beats at least this long get a mid-beat punch-in zoom
+PUNCH_IN_SCALE = 1.14
+
+
+def _even(x: float) -> int:
+    n = int(round(x))
+    return n if n % 2 == 0 else n + 1
 
 
 def render_synced_video(segments: list[dict[str, Any]], synced_video_path: str) -> str:
@@ -1415,12 +1548,25 @@ def render_synced_video(segments: list[dict[str, Any]], synced_video_path: str) 
                 f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1"
             )
 
-        filters.append(
+        base_chain = (
             f"[{idx}:v]setpts={speed_factor:.6f}*(PTS-STARTPTS),"
             f"fps={FPS},tpad=stop_mode=clone:stop_duration={pad_dur:.3f},"
             f"trim=start_frame=0:end_frame={target_frames},setpts=PTS-STARTPTS,"
-            f"{scale_crop},format=yuv420p[v{idx}]"
+            f"{scale_crop},format=yuv420p"
         )
+        punch_at = int(round(target_frames * 0.55))
+        if effect != "breakdown_slowmo" and target_dur >= PUNCH_IN_MIN_SEC and punch_at >= FPS:
+            # Long beat: punch-in zoom ~halfway through keeps a visual change every ~2 s without a new clip.
+            pw, ph = _even(TARGET_WIDTH * PUNCH_IN_SCALE), _even(TARGET_HEIGHT * PUNCH_IN_SCALE)
+            filters.append(
+                f"{base_chain},split=2[p{idx}a][p{idx}b];"
+                f"[p{idx}a]trim=end_frame={punch_at},setpts=PTS-STARTPTS[p{idx}c];"
+                f"[p{idx}b]trim=start_frame={punch_at},setpts=PTS-STARTPTS,"
+                f"scale={pw}:{ph},crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1[p{idx}d];"
+                f"[p{idx}c][p{idx}d]concat=n=2:v=1:a=0,format=yuv420p[v{idx}]"
+            )
+        else:
+            filters.append(f"{base_chain}[v{idx}]")
         concat_labels.append(f"[v{idx}]")
 
     filters.append(f"{''.join(concat_labels)}concat=n={len(segments)}:v=1:a=0[vout]")
@@ -1450,9 +1596,10 @@ def create_narrated_video_sequence(
     category: str | None = None,
     voice: str = "Orion",
     api_key: str | None = None,
-    target_clips: int = 10,
+    target_clips: int | None = None,
     topic: dict[str, Any] | None = None,
     learning_text: str | None = None,
+    length_variant: str = "short",
 ) -> dict[str, Any]:
     """
     Execute the full Video-First (Watch-Then-Narrate) pipeline:
@@ -1469,10 +1616,16 @@ def create_narrated_video_sequence(
     combined_audio_path = os.path.join(temp_dir, f"{run_id}_voice.wav")
     synced_video_path = os.path.join(temp_dir, f"{run_id}_synced.mp4")
 
-    # 1. Discover clips & build raw silent montage (~20 candidates so Director can pick 8-10 cohesive clips)
-    print("   [VN 1/5] 📂 Skenuji knihovnu B-roll a vybírám neokoukané klipy...", flush=True)
+    if length_variant not in LENGTH_VARIANTS:
+        length_variant = "short"
+    spec = LENGTH_VARIANTS[length_variant]
+    if target_clips is None:
+        target_clips = spec["beats"][1]
+
+    # 1. Discover clips & build raw silent montage (more candidates than beats so the Director can pick cohesive ones)
+    print(f"   [VN 1/5] 📂 Skenuji knihovnu B-roll a vybírám neokoukané klipy (varianta {length_variant.upper()}, {spec['total_label']})...", flush=True)
     clips = discover_broll_clips(broll_dir, probe_all=False)
-    candidate_clips = min(len(clips), max(target_clips + 10, 20))
+    candidate_clips = min(len(clips), max(target_clips + 10, spec["candidates"]))
     if topic and not category:
         category = topic.get("category")
     effective_mode, selected_category, plan = select_clip_sequence(
@@ -1497,7 +1650,7 @@ def create_narrated_video_sequence(
         if item["start_trim"] >= real_dur - 1.0:
             item["start_trim"] = max(0.0, round(real_dur - 2.2, 2))
         avail = max(1.0, real_dur - item["start_trim"])
-        per_clip_preview = 2.0 if len(plan) > 14 else 3.0
+        per_clip_preview = _preview_seconds(len(plan))
         preview_dur = round(min(per_clip_preview, avail), 3)
         item["preview_start"] = round(cursor, 3)
         item["raw_start"] = item["preview_start"]
@@ -1527,6 +1680,7 @@ def create_narrated_video_sequence(
         target_clips=target_clips,
         topic=topic,
         learning_text=learning_text,
+        length_variant=length_variant,
     )
 
     selected_indices = vision_data.get("selected_indices") or list(range(min(target_clips, len(plan))))
@@ -1550,13 +1704,17 @@ def create_narrated_video_sequence(
             wav_out_path=wav_seg_path,
             voice=voice,
         )
-        # Ensure TTS fits within source clip duration (mild atempo <= 1.15x, then clamp)
+        # Never cut speech. If the beat is longer than the clip: use the whole clip, then let
+        # render_synced_video slow the picture down (<= 1.35x) / hold the last frame. Only a very long beat
+        # gets a mild atempo (<= 1.12x) so the picture does not freeze for long.
         max_clip_dur = max(1.0, float(plan_item["src_dur"]) - float(plan_item.get("start_trim", 0.0)))
         if seg_dur > max_clip_dur - 0.1:
-            if plan_item.get("start_trim", 0.0) > 0.0 and seg_dur <= float(plan_item["src_dur"]):
+            if plan_item.get("start_trim", 0.0) > 0.0:
                 plan_item["start_trim"] = 0.0
                 max_clip_dur = float(plan_item["src_dur"])
-            seg_dur = _fit_wav_to_max_duration(wav_seg_path, max_dur=max_clip_dur, max_tempo=1.15)
+            if seg_dur > max_clip_dur * 1.3:
+                seg_dur = _fit_wav_to_max_duration(wav_seg_path, max_dur=max_clip_dur * 1.3,
+                                                   max_tempo=1.12, hard_clamp=False)
 
         start_t = round(timeline_cursor, 6)
         end_t = round(timeline_cursor + seg_dur, 6)
@@ -1577,6 +1735,28 @@ def create_narrated_video_sequence(
             "duration": round(seg_dur, 6),
             "audio_path": wav_seg_path,
         })
+
+    # Fixed like & subscribe outro on a fresh candidate clip (cached TTS, never written by the scriptwriter).
+    cta_wav, cta_text, cta_dur = get_cta_audio(client, temp_dir, run_id, voice=voice, history=history)
+    used_names = {s_["clip_name"] for s_ in segments}
+    cta_clip = next((c for c in plan if c["clip_name"] not in used_names), chosen_plan[0])
+    segment_wavs.append(cta_wav)
+    segments.append({
+        "index": len(segments),
+        "clip_path": cta_clip["clip_path"],
+        "clip_name": cta_clip["clip_name"],
+        "src_dur": cta_clip["src_dur"],
+        "start_trim": 0.0,
+        "effect": "zoom",
+        "visual_summary": "CTA outro",
+        "narration": cta_text,
+        "start_time": round(timeline_cursor, 6),
+        "end_time": round(timeline_cursor + cta_dur, 6),
+        "duration": round(cta_dur, 6),
+        "audio_path": cta_wav,
+        "is_cta": True,
+    })
+    timeline_cursor += cta_dur
 
     total_duration = round(concatenate_wav_segments(segment_wavs, combined_audio_path), 6)
 
@@ -1605,4 +1785,6 @@ def create_narrated_video_sequence(
         "segments": segments,
         "hook_line": segments[0]["narration"] if segments else "",
         "topic": topic,
+        "length_variant": length_variant,
+        "cta_line": cta_text,
     }

@@ -35,7 +35,9 @@ from whisper_engine import transcribe_and_make_subtitles
 from sfx_engine import build_sfx_track
 from uploader import upload_short
 from video_narrator import (
+    UTILITY_MODELS,
     VISION_MODELS,
+    BillingExhaustedError,
     VideoNarratorError,
     create_narrated_video_sequence,
     is_model_unavailable_for_key,
@@ -435,8 +437,8 @@ def get_available_text_models(client: genai.Client) -> list:
                     discovered.append(m_id)
     except Exception: pass
 
-    # Same best-first order as Vision (gemini-4-carbon -> argon -> hydrogen -> 3.x flash)
-    return rank_models(discovered, VISION_MODELS)
+    # Only the Vision scriptwriter gets Carbon; every other text job starts at Hydrogen.
+    return rank_models(discovered, UTILITY_MODELS)
 
 def generate_scene_breakdown_script(client: genai.Client, scene_item: dict) -> dict:
     cat = scene_item.get("category", "city")
@@ -1135,6 +1137,7 @@ def run_cycle(
     dry_run: bool = False,
     mode: str = "auto",
     no_upload: bool = False,
+    length: str = "auto",
 ):
     lock_fh = _acquire_run_lock()
     if lock_fh is None:
@@ -1142,7 +1145,8 @@ def run_cycle(
         return
 
     try:
-        _run_cycle_locked(schedule=schedule, privacy=privacy, dry_run=dry_run, mode=mode, no_upload=no_upload)
+        _run_cycle_locked(schedule=schedule, privacy=privacy, dry_run=dry_run, mode=mode, no_upload=no_upload,
+                          length=length)
     finally:
         _release_run_lock(lock_fh)
 
@@ -1153,10 +1157,13 @@ def _run_cycle_locked(
     dry_run: bool = False,
     mode: str = "auto",
     no_upload: bool = False,
+    length: str = "auto",
 ):
     print("\n" + "=" * 60)
     print("  ZAHÁJENÍ AUTOMATICKÉHO CYKLU GTA 6 SHORTS (VIDEO-FIRST)")
     print("=" * 60)
+    # Local server time (the LXC runs in Europe/Prague) -> lets us check in cron.log that cron fires on time.
+    print(f"Start: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} | slot: {schedule or '-'}")
 
     key = os.environ.get("GEMINI_API_KEY")
     ts = int(time.time())
@@ -1201,6 +1208,16 @@ def _run_cycle_locked(
     except Exception as e:
         print(f"⚠️ Výběr tématu selhal ({e}), téma se určí z klipů jako dřív.")
 
+    # Short (~30 s) / long (~50 s): alternate, lean towards the winner once analytics shows a clear one.
+    length_variant = "short"
+    try:
+        from analytics_engine import choose_length_variant
+        length_variant = length if length in ("short", "long") else choose_length_variant(history, learning)
+    except Exception as e:
+        print(f"⚠️ Volba délky selhala ({e}), použiji SHORT.")
+    print(f"⏱️ Délková varianta: {length_variant.upper()} (váhy: {(learning or {}).get('length_weights', {})})")
+    cta_line = ""
+
     temp_artifacts = []
     try:
         print("[1/4] Sestavuji tichý B-roll sestřih a spouštím Gemini Vision (Watch-Then-Narrate)...")
@@ -1213,7 +1230,10 @@ def _run_cycle_locked(
             api_key=key,
             topic=topic,
             learning_text=(learning or {}).get("text"),
+            length_variant=length_variant,
         )
+        length_variant = narrated.get("length_variant", length_variant)
+        cta_line = narrated.get("cta_line", "")
         hook_text = narrated.get("hook_text", "")
         hook_line = narrated.get("hook_line", "")
 
@@ -1264,8 +1284,16 @@ def _run_cycle_locked(
             cut_timestamps=cut_timestamps,
             mode=chosen_mode,
         )
+    except BillingExhaustedError as bill_err:
+        # 402 = prepaid Gemini credits are gone. No retries, no fallback video: this slot is skipped.
+        print(f"⛔ Gemini kredit vyčerpán (402) - slot {schedule or ''} vynechávám, nic se nepublikuje. ({str(bill_err)[:160]})")
+        print("   Dobij kredit v AI Studiu; další cron běh to zkusí znovu.")
+        return
     except VideoNarratorError as vn_err:
-        print(f"⚠️ Video-First pipeline selhal ({vn_err}). Spouštím nouzový legacy fallback...")
+        # The legacy pipeline (old prompts, generic clips) is never good enough to go public:
+        # it only renders into output/ for a manual look, upload is forced off.
+        print(f"⚠️ Video-First pipeline selhal ({vn_err}). Legacy fallback jen vyrenderuje video do output/ - NEPUBLIKUJE se.")
+        skip_upload = True
         success, out_path, title, description, script, category, chosen_mode, used_clips = _run_legacy_fallback(
             mode=mode, key=key, ts=ts
         )
@@ -1288,7 +1316,7 @@ def _run_cycle_locked(
                 video_id=str(vid_url).rstrip("/").rsplit("/", 1)[-1],
                 topic=(topic or {}).get("topic"), angle=(topic or {}).get("angle"),
                 topic_source=(topic or {}).get("source"), hook_text=hook_text, hook_line=hook_line,
-                duration=round(float(total_dur or 0.0), 1),
+                duration=round(float(total_dur or 0.0), 1), length_variant=length_variant, cta_line=cta_line,
             )
             print(f"-> Téma '{title}' úspěšně uloženo do historie kanálu.")
 
@@ -1326,5 +1354,8 @@ if __name__ == "__main__":
     p.add_argument("--dry-run", action="store_true", help="Vyrenderovat video lokálně bez uploadu")
     p.add_argument("--no-upload", action="store_true", help="Alias pro --dry-run: přeskočit upload na YouTube/TikTok")
     p.add_argument("--mode", default="auto", choices=["auto", "news", "breakdown"], help="Režim videa: news (multicut faktů), breakdown (rozbor konkrétní scény se slow-mo zoomem), nebo auto")
+    p.add_argument("--length", default="auto", choices=["auto", "short", "long"],
+                   help="Délka: short (~30 s), long (~50 s), auto = střídání podle historie a analytiky")
     args = p.parse_args()
-    run_cycle(schedule=args.schedule, privacy=args.privacy, dry_run=args.dry_run, mode=args.mode, no_upload=args.no_upload)
+    run_cycle(schedule=args.schedule, privacy=args.privacy, dry_run=args.dry_run, mode=args.mode,
+              no_upload=args.no_upload, length=args.length)

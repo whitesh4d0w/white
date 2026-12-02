@@ -30,8 +30,8 @@ TEMP_DIR = BASE_DIR / "temp"
 INDEX_NAME = "clip_index.json"
 CATEGORIES = ["water", "police", "cars", "heist", "city"]
 
-# Frame tagging is easy: cheapest models first.
-TAG_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.8-flash"]
+# Frame tagging: Hydrogen first (project rule: Carbon only writes scripts, everything else Hydrogen).
+TAG_MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 TAG_PROMPT = """You get {n} GTA 6 frames, numbered 0..{last}. For EACH frame return:
 - "category": exactly one of
@@ -117,9 +117,10 @@ def tag_frames(client, frames: list[Path], models: list[str] | None = None) -> l
     or None when no model answered."""
     from google.genai import types
     try:
-        from video_narrator import is_model_unavailable_for_key
+        from video_narrator import is_billing_exhausted, is_model_unavailable_for_key
     except Exception:
         is_model_unavailable_for_key = lambda e: ("404" in e or "403" in e or "limit: 0" in e.lower())
+        is_billing_exhausted = lambda e: "402" in e and "resource_exhausted" in e.lower()
 
     contents: list[Any] = [TAG_PROMPT.format(n=len(frames), last=len(frames) - 1)]
     for idx, fp in enumerate(frames):
@@ -162,6 +163,9 @@ def tag_frames(client, frames: list[Path], models: list[str] | None = None) -> l
                 return out
             except Exception as e:
                 msg = str(e)
+                if is_billing_exhausted(msg):
+                    print("    ⛔ Gemini kredit vycerpan (402) - tagovani konci.")
+                    return None
                 if is_model_unavailable_for_key(msg):
                     print(f"    -> {model_name} neni pro klic dostupny, zkousim dalsi.")
                     break

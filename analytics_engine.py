@@ -36,6 +36,22 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
 MIN_AGE_HOURS = 36
+LENGTH_VARIANTS = ("short", "long")
+LONG_FROM_SEC = 40.0  # older videos without a stored variant are classified by their duration
+
+
+def length_variant_of(entry: dict[str, Any]) -> str | None:
+    """'short' / 'long' from the stored variant, else from the stored duration, else None (unknown)."""
+    v = entry.get("length_variant")
+    if v in LENGTH_VARIANTS:
+        return v
+    try:
+        dur = float(entry.get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0:
+        return None
+    return "long" if dur >= LONG_FROM_SEC else "short"
 METRICS = "views,averageViewPercentage,averageViewDuration,likes,shares,subscribersGained"
 
 
@@ -137,6 +153,7 @@ def refresh_performance(history: list[dict] | None = None) -> dict[str, dict[str
             "category": h.get("category"),
             "hook_line": h.get("hook_line"),
             "duration": h.get("duration"),
+            "length_variant": length_variant_of(h),
         }
     PERF_FILE.write_text(json.dumps({"fetched_at": int(time.time()), "videos": perf}, indent=1,
                                     ensure_ascii=False), encoding="utf-8")
@@ -188,6 +205,9 @@ def summarize(perf: dict[str, dict[str, Any]], window_days: int = 30) -> dict[st
             bits.append(f'hook: "{r["hook_line"]}"')
         if r.get("angle"):
             bits.append(f'angle: {r["angle"]}')
+        if r.get("length_variant"):
+            dur = f' {float(r["duration"]):.0f}s' if r.get("duration") else ""
+            bits.append(f'length: {r["length_variant"]}{dur}')
         return "  - " + " | ".join(bits)
 
     best, worst = ranked[:4], ranked[-3:]
@@ -198,8 +218,31 @@ def summarize(perf: dict[str, dict[str, Any]], window_days: int = 30) -> dict[st
         "text": text,
         "category_weights": weights("category"),
         "angle_weights": weights("angle"),
+        "length_weights": weights("length_variant"),
         "n_videos": len(settled),
     }
+
+
+def choose_length_variant(history: list[dict] | None, learning: dict[str, Any] | None = None) -> str:
+    """
+    Alternate short / long. Once analytics has a clear winner (weight ratio >= 1.25, needs a few settled
+    videos of both lengths thanks to the shrinkage in summarize), pick the winner 2x as often,
+    but never the same length three times in a row so the loser keeps getting measured.
+    """
+    import random
+
+    recent = [length_variant_of(e) for e in (history or []) if isinstance(e, dict)]
+    recent = [v for v in recent if v]
+    last = recent[-1] if recent else None
+    other = {"short": "long", "long": "short"}
+    weights = (learning or {}).get("length_weights") or {}
+    ws, wl = float(weights.get("short", 1.0)), float(weights.get("long", 1.0))
+    if not ("short" in weights and "long" in weights) or max(ws, wl) / max(min(ws, wl), 1e-6) < 1.25:
+        return other[last] if last else "short"
+    if len(recent) >= 2 and recent[-1] == recent[-2]:
+        return other[recent[-1]]
+    winner = "short" if ws > wl else "long"
+    return winner if random.random() < 2 / 3 else other[winner]
 
 
 def load_learning(history: list[dict] | None = None, refresh: bool = True) -> dict[str, Any] | None:
@@ -223,3 +266,5 @@ if __name__ == "__main__":
         print(learn["text"])
         print("Vahy kategorii:", learn["category_weights"])
         print("Vahy uhlu:", learn["angle_weights"])
+        print("Vahy delky:", learn.get("length_weights"))
+        print("Dalsi varianta:", choose_length_variant(hist, learn))
