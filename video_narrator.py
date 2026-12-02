@@ -53,11 +53,6 @@ except ImportError:
     CONFIG_FPS = 30
 
 try:
-    from semantic_engine import classify_clip as _semantic_classify_clip
-except ImportError:
-    _semantic_classify_clip = None
-
-try:
     from clip_index import load_index as _load_clip_index, relevance as _clip_relevance
 except ImportError:  # clip index is optional
     _load_clip_index = lambda broll_dir: {}
@@ -220,9 +215,6 @@ def _load_api_key(api_key: str | None = None, broll_dir: str | None = None) -> s
 
 def _classify_clip(filename: str) -> str:
     """Classify a B-roll clip filename into a semantic GTA 6 category."""
-    if _semantic_classify_clip is not None:
-        return _semantic_classify_clip(filename)
-
     base = os.path.basename(filename).lower()
     for cat in VALID_CATEGORIES:
         if base.startswith(f"{cat}_"):
