@@ -139,13 +139,22 @@ def download_section(url: str, start: float, duration: float, out: Path) -> bool
 
 
 def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, mode: str = "full",
-                     oversample: float = 0.0, until: float = 0.95, batch: int = 20, keep_source: bool = False):
+                     oversample: float = 0.0, until: float = 0.95, batch: int = 20, keep_source: bool = False,
+                     want: list[str] | None = None, min_gap: float = 15.0):
+    """
+    want:    keep only these categories (e.g. ["police", "water", "heist"]); everything else is tagged
+             but thrown away. Use a high --oversample, the wanted scenes are rare.
+    min_gap: with `want`, two kept clips must be at least this many seconds apart in the source,
+             so one long chase does not fill the library with near-identical shots.
+    """
+    want = [w for w in (want or []) if w]
     client = load_gemini_client()
     if not client:
         return
     print("=" * 65)
     print("🎬 GAMEPLAY HARVESTER (usporna verze)")
-    print(f"URL: {url}\nCil: {num_clips} klipu | rezim: {mode} | batch: {batch} snimku/request")
+    print(f"URL: {url}\nCil: {num_clips} klipu | rezim: {mode} | batch: {batch} snimku/request"
+          + (f" | jen kategorie: {', '.join(want)}" if want else ""))
     print("=" * 65)
 
     info = get_info(url)
@@ -161,7 +170,7 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
             print(f"⚠️ Na disku je jen {free_gb:.1f} GB volnych, prepinam na --mode sections.")
             mode = "sections"
     if oversample <= 0:
-        oversample = 3.0 if mode == "full" else 1.3
+        oversample = (10.0 if want else 3.0) if mode == "full" else 1.3
 
     n_cand = max(num_clips, int(round(num_clips * oversample)))
     start_t = min(600.0, total * 0.05)
@@ -174,7 +183,7 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
     work = TEMP_DIR / f"harvest_{source_id}_{ts_now}"
     work.mkdir(parents=True, exist_ok=True)
     full_src: Path | None = None
-    stats = {"letterbox": 0, "dark": 0, "ai_cutscene": 0, "download_fail": 0}
+    stats = {"letterbox": 0, "dark": 0, "ai_cutscene": 0, "download_fail": 0, "unwanted": 0, "too_close": 0}
     saved: list[str] = []
 
     try:
@@ -222,8 +231,14 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
                 print("❌ Zadny Gemini model neodpovedel - koncim, nic neukladam neotagovane.")
                 break
             for c, info in zip(chunk, infos):
+                src_t = c.get("orig_t", c["t"])
                 if info["category"] == "skip":
                     stats["ai_cutscene"] += 1
+                elif want and info["category"] not in want:
+                    stats["unwanted"] += 1
+                elif want and any(a["cat"] == info["category"] and abs(a.get("orig_t", a["t"]) - src_t) < min_gap
+                                  for a in accepted):
+                    stats["too_close"] += 1
                 else:
                     c["cat"] = info["category"]
                     c["info"] = info
@@ -253,6 +268,13 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
     print(f"🎉 Ulozeno {len(saved)} klipu | Gemini requestu: {TagStats.requests}")
     print(f"   Vyrazeno zdarma: letterbox {stats['letterbox']}, tma {stats['dark']} | "
           f"AI cutscena/menu: {stats['ai_cutscene']} | chyba stazeni: {stats['download_fail']}")
+    if want:
+        by_cat = {}
+        for name in saved:
+            cat = name.split("_", 1)[0]
+            by_cat[cat] = by_cat.get(cat, 0) + 1
+        print(f"   Chtene kategorie: {by_cat or '-'} | jina kategorie: {stats['unwanted']} | "
+              f"moc blizko predchozimu: {stats['too_close']}")
     print("=" * 65)
 
     try:
@@ -275,7 +297,12 @@ if __name__ == "__main__":
     p.add_argument("--batch", type=int, default=20, help="snimku na 1 Gemini request")
     p.add_argument("--duration", type=float, default=4.5, help="delka klipu v sekundach")
     p.add_argument("--keep-source", action="store_true", help="u --mode full nemazat stazene video")
+    p.add_argument("--want", default="",
+                   help="jen tyto kategorie, carkou: police,water,heist (ostatni se zahodi)")
+    p.add_argument("--min-gap", type=float, default=15.0,
+                   help="s --want: min. odstup klipu stejne kategorie ve zdroji (s)")
     a = p.parse_args()
     harvest_gameplay(a.url, num_clips=a.clips, clip_duration=a.duration, mode=a.mode,
                      oversample=a.oversample, until=a.until, batch=max(1, min(a.batch, 40)),
-                     keep_source=a.keep_source)
+                     keep_source=a.keep_source,
+                     want=[w.strip().lower() for w in a.want.split(",") if w.strip()], min_gap=a.min_gap)
