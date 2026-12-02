@@ -230,7 +230,9 @@ def fetch_trends(client, models: list[str] | None = None) -> list[dict[str, Any]
         is_model_unavailable_for_key = lambda e: "404" in e or "403" in e
     prompt = TREND_PROMPT.format(today=datetime.now(timezone.utc).strftime("%B %d, %Y"),
                                  angles=", ".join(ANGLES))
+    unverified: list[dict[str, Any]] = []
     for model in (models or VISION_MODELS):
+        print(f"   [Trends] hledam trendy pres {model} (Google Search, muze trvat 1-5 min)...", flush=True)
         try:
             res = client.models.generate_content(
                 model=model,
@@ -238,7 +240,7 @@ def fetch_trends(client, models: list[str] | None = None) -> list[dict[str, Any]
                 config=types.GenerateContentConfig(
                     tools=[types.Tool(google_search=types.GoogleSearch())],
                     temperature=0.4,
-                    http_options=types.HttpOptions(timeout=180000),
+                    http_options=types.HttpOptions(timeout=300000),
                 ),
             )
             data = _extract_json(getattr(res, "text", "") or "")
@@ -253,25 +255,25 @@ def fetch_trends(client, models: list[str] | None = None) -> list[dict[str, Any]
                         sources.append(uri)
             except Exception:
                 pass
-            if not sources:
-                # Without grounding sources we can't trust the "facts" -> treat as unverified, drop facts.
-                print(f"   [Trends] {model}: odpoved bez zdroju, fakta zahazuji.")
-            topics = []
-            for t in data.get("topics", []):
-                ct = _clean_topic(t, sources)
-                if ct:
-                    if not sources:
-                        ct["facts"], ct["hook_fact"] = [], ""
-                    topics.append(ct)
-            if topics:
+            topics = [ct for ct in (_clean_topic(t, sources) for t in data.get("topics", [])) if ct]
+            if topics and sources:
                 print(f"   [Trends] {len(topics)} trendu pres {model} ({len(sources)} zdroju).")
                 return topics
+            if topics and not unverified:
+                # No web sources = the model may not have searched at all. Keep as a last resort only:
+                # no facts, and weighted like an evergreen topic, not a trend.
+                for ct in topics:
+                    ct["facts"], ct["hook_fact"], ct["source"] = [], "", "unverified"
+                unverified = topics
+            print(f"   [Trends] {model}: odpoved bez zdroju z webu, zkousim dalsi model.")
         except Exception as e:
             msg = str(e)
             if is_model_unavailable_for_key(msg):
                 continue
             print(f"   [Trends] {model} selhal: {msg[:140]}")
-    return []
+    if unverified:
+        print(f"   [Trends] zadny model nevratil zdroje - pouzivam {len(unverified)} neoverenych temat bez faktu.")
+    return unverified
 
 
 def load_trends(client=None, force: bool = False) -> list[dict[str, Any]]:
@@ -337,7 +339,10 @@ def choose_topic(
         fit = int(t.get("visual_fit", 0) or 0)
         if fit < 3:
             continue  # cached trends from before the visual_fit filter, or topics our clips can't show
-        base = 6.0 if float(t.get("hours_old", 48)) <= 48 else 4.0  # trends win ~2/3 of picks with 6-10 trends
+        if t.get("source") == "unverified":
+            base = 1.0  # no web sources -> same weight as an evergreen topic
+        else:
+            base = 6.0 if float(t.get("hours_old", 48)) <= 48 else 4.0  # trends win ~2/3 of picks with 6-10 trends
         base *= fit / 5.0
         cands.append((base, t))
     for t in TOPIC_POOL:
