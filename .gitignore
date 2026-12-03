@@ -57,3 +57,6 @@ qa_log.jsonl
 ops/agent/state/
 costs.json
 queue/
+
+# Instrukce pro Claude Code - jen lokalne, ne ve verejnem repu
+CLAUDE.md
