@@ -56,3 +56,4 @@ facts_cache.json
 qa_log.jsonl
 ops/agent/state/
 costs.json
+queue/

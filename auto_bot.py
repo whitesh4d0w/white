@@ -1231,6 +1231,46 @@ def _purge_old_outputs(max_age_days: float = OUTPUT_MAX_AGE_DAYS) -> None:
         print(f"🧹 output/: smazano {removed} videi starsich nez {max_age_days:g} dny ({freed / 1e6:.0f} MB).")
 
 
+def _publish_from_queue(history: list, schedule, privacy: str) -> bool:
+    """Live slot: upload the oldest valid QA-passed video from queue/ (video_queue.py) instead of generating one.
+    Returns True when the slot was handled (uploaded or the upload failed), False = nothing usable queued."""
+    try:
+        import video_queue
+        item = video_queue.pop_ready(history)
+    except Exception as e:
+        print(f"⚠️ Fronta videi nedostupna: {type(e).__name__}: {str(e)[:160]}")
+        return False
+    if not item:
+        return False
+    q_path, meta = item
+    q_title = meta["title"]
+    qa = dict(meta.get("qa") or {})
+    print(f"📦 Fronta: publikuji hotove video '{q_title}' (QA skore {qa.get('score')}, {meta.get('duration')} s) "
+          "misto generovani noveho.")
+    vid_url = upload_short(q_path, title=q_title, description=meta.get("description", ""), privacy=privacy,
+                           schedule=schedule, delete_after=False, category=meta.get("category", "city"))
+    if not vid_url:
+        _report(dry_run=False, ok=False, slot=schedule, title=q_title, reasons=["YouTube upload z fronty nevratil URL"],
+                metrics=qa)
+        return True
+    save_to_history(
+        q_title, meta.get("script", ""), category=meta.get("category"), used_clips=meta.get("used_clips"),
+        mode=meta.get("mode"), video_id=str(vid_url).rstrip("/").rsplit("/", 1)[-1],
+        topic=meta.get("topic"), angle=meta.get("angle"), topic_source=meta.get("topic_source"),
+        hook_text=meta.get("hook_text"), hook_line=meta.get("hook_line"), duration=meta.get("duration"),
+        length_variant=meta.get("length_variant"), cta_line=meta.get("cta_line"), from_queue=True,
+    )
+    _report(dry_run=False, ok=True, slot=schedule, title=q_title, url=vid_url, metrics=dict(qa, source="fronta"))
+    if os.getenv("BUFFER_API_KEY"):
+        try:
+            from tiktok_buffer import post_video_to_buffer_queue
+            post_video_to_buffer_queue(q_path, caption=f"{q_title} #GTA6 #Gaming #Shorts #Viral", channel_filter="GTA")
+        except Exception as e:
+            print(f"⚠️ Varování: Upload na TikTok přes Buffer selhal: {e}")
+    video_queue.remove(q_path)
+    return True
+
+
 def run_cycle(
     schedule: str = None,
     privacy: str = "unlisted",
@@ -1279,6 +1319,13 @@ def _run_cycle_locked(
     ts = int(time.time())
     skip_upload = bool(dry_run or no_upload)
     history = load_history()
+
+    # Live slot: a finished, QA-passed video waiting in queue/ goes out first (no Gemini cost).
+    if not skip_upload and _publish_from_queue(history, schedule, privacy):
+        print("\n" + "=" * 60)
+        print("  CYKLUS DOKONCEN (video z fronty).")
+        print("=" * 60 + "\n")
+        return
 
     print(f"Režim generování: {mode.upper()}")
 
@@ -1494,6 +1541,18 @@ def _run_cycle_locked(
         print("[DRY RUN / NO UPLOAD] Nahrávání přeskočeno, video zachováno.")
         if narrated is not None:  # dry run that passed QA: log it (no Discord message)
             _report(dry_run=True, ok=True, slot=schedule, title=title, metrics=qa_metrics)
+            try:  # metadata for the queue; publishing it needs an explicit `video_queue.py add`
+                import video_queue
+                video_queue.write_sidecar(out_path, {
+                    "title": title, "description": description, "category": category, "mode": chosen_mode,
+                    "script": script, "used_clips": used_clips, "topic": (topic or {}).get("topic"),
+                    "angle": (topic or {}).get("angle"), "topic_source": (topic or {}).get("source"),
+                    "hook_text": hook_text, "hook_line": hook_line,
+                    "duration": round(float(narrated.get("total_duration") or total_dur or 0.0), 1),
+                    "length_variant": length_variant, "cta_line": cta_line, "qa": qa_metrics})
+                print(f"📦 Proslo QA - do fronty: venv/bin/python3 video_queue.py add output/{os.path.basename(out_path)}")
+            except Exception as e:
+                print(f"⚠️ Metadata pro frontu se neulozila: {e}")
 
     print("\n" + "=" * 60)
     print("  CYKLUS DOKONCEN! VIDEO VYTVORENO BEZ COPYRIGHT CLAIMS.")

@@ -34,6 +34,7 @@ case "$cmd" in
     echo "== disk: $(df -h "$BOT" | tail -1 | awk '{print $4" volno ("$5" pouzito)"}')"
     echo "== output/: $(ls "$BOT"/output/*.mp4 2>/dev/null | wc -l) videi, temp/: $(du -sh "$BOT/temp" 2>/dev/null | cut -f1)"
     echo "== Gemini rozpocet:"; $PY gemini_client.py 2>&1 | redact | tail -n 6
+    echo "== fronta videi:"; $PY video_queue.py list 2>&1 | redact
     echo "== posledni behy:"; grep -a '^Start: ' "$BOT/cron.log" | tail -6
     echo "== git: $(git -C "$BOT" rev-parse --abbrev-ref HEAD) | zmeny: $(git -C "$BOT" status --porcelain | grep -v history.json | wc -l)"
     if [ -d "$FIX" ]; then
