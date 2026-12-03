@@ -763,7 +763,11 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
 2. ONE UNIFIED STORY (Hook -> Escalation -> Payoff). Never "First we see X... next we see Y...".
 3. CLIP SELECTION & REORDERING: pick and reorder ONLY {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices".
    The FIRST clip must be the most visually striking, action-in-progress shot (movement, explosion, chase, crash) - never a slow establishing shot.
-4. STRICT PACING: each "narration" is {spec['words']} words (one clip, no looping). Punchy, spoken English, no filler words.
+4. STRICT PACING: each "narration" is {spec['words']} words (one clip, no looping).
+   HUMAN VOICE: all beats together are ONE script a real creator says out loud to a friend. Write the whole
+   script as flowing speech first, then cut it across the clips: a sentence may continue over two beats, use
+   contractions (it's, you'll, don't) and connective words (so, but, and here's the thing, which means).
+   Never telegraphic fragments like "Cops remember car." Read it aloud in your head - it must sound natural.
    Target spoken runtime: {spec['speech_sec']} seconds ({min_sel}-{max_sel} beats), at most {spec['max_words']} words in total. EVERY beat must add a NEW piece of
    information - no filler, no repeating the hook in other words. Viewers leave gradually when the middle has nothing new.
 5. BEAT 0 (the hook, spoken in the first 2 seconds) must be specific and concrete. Use ONE hook type:
@@ -1232,17 +1236,22 @@ VERIFIED FACTS: {facts}
 TITLE: {title}
 ON-SCREEN HOOK TEXT: {hook_text}
 
+FULL SCRIPT AS SPOKEN: {full_script}
+
 BEATS (each beat is spoken over one gameplay clip; "clip shows" comes from an independent auto-tagger,
 "writer saw" from the scriptwriter):
 {beats}
 
-Score 1-10 (10 = ready to publish). Judge mainly:
+Score 1-10 (10 = ready to publish; 9-10 only if a real viewer would not notice it was written by AI). Judge mainly:
 1. ONE TOPIC: every beat serves the same single topic (no unrelated detours, no generic filler).
 2. HOOK DELIVERS: the title, hook text and first beat promise something, and the beats really deliver it
    (e.g. "3 tips" -> three real, concrete tips; "GTA 5 vs 6" -> real differences).
 3. BEAT FITS CLIP: each narration fits its clip's subject and kind of action (a driving tip over a driving clip
    fits; a beat about boats, menus or phone apps over a car clip does not). The clip does not have to prove every
    detail of a verified fact. A beat that names a mechanic the clip clearly cannot show is a mismatch.
+4. SOUNDS HUMAN (read FULL SCRIPT above aloud): natural spoken flow like a real creator, the hook sets up what
+   follows (a countdown is announced before "Number 3"), points connect, no choppy robotic fragments, no point
+   that is just a part or a conclusion of another point. Choppy or robotic = score 6 at most.
 Also penalise vague claims, invented facts beyond the verified ones, and beats that repeat each other.
 Leaving a verified fact out or keeping it short is FINE - never ask for more facts or more detail.
 
@@ -1269,8 +1278,8 @@ def repeated_beats(chosen: list[dict[str, Any]]) -> list[tuple[int, int]]:
 
 
 def _low_thinking(model_name: str) -> Any:
-    return (types.ThinkingConfig(thinking_level="LOW") if "gemini-4" in model_name
-            else types.ThinkingConfig(thinking_budget=0))
+    # thinking_budget=0 is rejected (400) by gemini-3.5-flash-lite; thinking_level LOW works on 3.5+ and gemini-4
+    return types.ThinkingConfig(thinking_level="LOW")
 
 
 def countdown_problems(narrations: list[str]) -> list[str]:
@@ -1302,8 +1311,11 @@ def countdown_problems(narrations: list[str]) -> list[str]:
 def _countdown_plan(length_variant: str) -> str:
     spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
     lo, hi = spec["beats"]
-    return (f"COUNTDOWN BEAT PLAN ({lo}-{hi} beats): 1-2 hook beats, then Number 3, Number 2, Number 1 with 2-3 beats "
-            f"each (say 'Number 3' / 'Number 2' / 'Number 1' at the start of the first beat of each point).")
+    return (f"COUNTDOWN BEAT PLAN ({lo}-{hi} beats): 1-2 hook beats that SAY what is being counted down, in words a "
+            f"person would use (e.g. \"Three things Vice City cops do that GTA 5 cops never did.\"), then Number 3, "
+            f"Number 2, Number 1 with 2-3 beats each (say 'Number 3' / 'Number 2' / 'Number 1' at the start of the "
+            f"first beat of each point). The three points are three DIFFERENT facts - never one fact split into "
+            f"parts, and never a conclusion or a how-to as a point. Number 1 is the most surprising one.")
 
 
 def review_script(
@@ -1349,7 +1361,8 @@ def review_script(
         prompt = REVIEW_PROMPT.format(
             topic=((topic or {}).get("topic") if isinstance(topic, dict) else None) or f"(free topic, {category} clips)",
             angle=angle or "-", facts="; ".join(facts) if facts else "(none)",
-            title=vision_data.get("title", ""), hook_text=vision_data.get("hook_text", ""), beats=beats)
+            title=vision_data.get("title", ""), hook_text=vision_data.get("hook_text", ""), beats=beats,
+            full_script=" ".join(narrations))
         for model_name in UTILITY_MODELS[:2]:
             try:
                 res = client.models.generate_content(
@@ -1406,6 +1419,8 @@ HOW TO FIX:
 - If a fact has no fitting clip, drop the fact (rewrite that beat about what is visible, still on topic).
 - Each narration {words} words, at most {max_words} words in total, {lo}-{hi} beats. The last beat is the payoff
   and must not use a clip marked LOW QUALITY. No call to action, no like/subscribe.{countdown}
+- Keep it sounding like ONE natural spoken script (contractions, connective words, a sentence may run over two
+  beats); fix choppy fragments the editor mentions.
 - Change the title or hook text only if the editor says they do not deliver.
 - "visual_summary" = what that beat's clip shows (copy the candidate description).
 
