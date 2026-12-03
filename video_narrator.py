@@ -108,10 +108,10 @@ VISION_MODELS = SCRIPT_MODELS  # backwards-compatible name
 #   candidates  = clips shown to Vision, preview = seconds per candidate in the silent montage
 LENGTH_VARIANTS: dict[str, dict[str, Any]] = {
     "short": {"beats": (8, 9), "words": "6-8", "speech_sec": "25-27", "candidates": 20, "preview": 2.0,
-              "total_label": "~30 s"},
+              "total_label": "~30 s", "max_words": 64},
     # Gemini TTS speaks ~2.2 words/s: 12 beats x 8 words ~ 44 s + CTA ~ 47-50 s (8-11 words gave 61 s).
     "long": {"beats": (11, 13), "words": "7-9", "speech_sec": "42-46", "candidates": 26, "preview": 1.6,
-             "total_label": "~50 s"},
+             "total_label": "~50 s", "max_words": 100},
 }
 
 # The CTA is never left to the scriptwriter (it got dropped or cut off). A fixed outro is appended to every
@@ -764,7 +764,7 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
 3. CLIP SELECTION & REORDERING: pick and reorder ONLY {min_sel}-{max_sel} tightly related clips from 0..{n_candidates - 1} in "selected_indices".
    The FIRST clip must be the most visually striking, action-in-progress shot (movement, explosion, chase, crash) - never a slow establishing shot.
 4. STRICT PACING: each "narration" is {spec['words']} words (one clip, no looping). Punchy, spoken English, no filler words.
-   Target spoken runtime: {spec['speech_sec']} seconds ({min_sel}-{max_sel} beats). EVERY beat must add a NEW piece of
+   Target spoken runtime: {spec['speech_sec']} seconds ({min_sel}-{max_sel} beats), at most {spec['max_words']} words in total. EVERY beat must add a NEW piece of
    information - no filler, no repeating the hook in other words. Viewers leave gradually when the middle has nothing new.
 5. BEAT 0 (the hook, spoken in the first 2 seconds) must be specific and concrete. Use ONE hook type:
    - GTA 5 vs 6 (best on this channel): "In GTA 5 you carried 20 guns. Not anymore..."
@@ -772,7 +772,11 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
    - Number/result first: "This heist paid out triple because of one choice..."
    - Contrarian: "GTA 6 quietly killed the old weapon wheel..."
    - Visual directive: "Watch the tires on this car very closely..."
-6. MIDDLE BEATS escalate the same topic, each tied to what is on screen in that clip.
+6. MIDDLE BEATS escalate the same topic. VISIBLE-FIRST: every narration must be about something a viewer can
+   SEE in that beat's clip (the auto-tag hint says what an independent editor sees there). A fact may only be
+   spoken over a clip that shows it; if no clip shows a fact, leave the fact out - fewer facts on the right clips
+   beat more facts on the wrong ones. Never narrate button presses, menus, phone apps or HUD details unless that
+   clip shows them.
 7. FINAL BEAT: the payoff - the most satisfying fact or tip of the Short, as one complete sentence (same word limit).
    Its clip must be bright and sharp: never a clip marked LOW QUALITY.
    Do NOT write any call to action and never mention like/subscribe/comment: a fixed "like and subscribe"
@@ -1218,7 +1222,7 @@ def _call_vision_with_failover(
 
 # ----------------------------------------------------------------------------- script review (before TTS/render)
 SCRIPT_REVIEW_MIN_SCORE = 7
-SCRIPT_REVIEW_RETRIES = 2  # at most 2 regenerations after the first draft (3 Vision calls worst case)
+SCRIPT_REVIEW_RETRIES = 2  # at most 2 targeted text-only repairs after the Vision draft (+1 visual-only last resort)
 
 REVIEW_PROMPT = """You are a strict YouTube Shorts editor. Rate this GTA 6 Short script BEFORE it is recorded.
 
@@ -1236,13 +1240,21 @@ Score 1-10 (10 = ready to publish). Judge mainly:
 1. ONE TOPIC: every beat serves the same single topic (no unrelated detours, no generic filler).
 2. HOOK DELIVERS: the title, hook text and first beat promise something, and the beats really deliver it
    (e.g. "3 tips" -> three real, concrete tips; "GTA 5 vs 6" -> real differences).
-3. BEAT FITS CLIP: each narration matches what its clip shows (a beat about boats over a car clip is a mismatch).
+3. BEAT FITS CLIP: each narration fits its clip's subject and kind of action (a driving tip over a driving clip
+   fits; a beat about boats, menus or phone apps over a car clip does not). The clip does not have to prove every
+   detail of a verified fact. A beat that names a mechanic the clip clearly cannot show is a mismatch.
 Also penalise vague claims, invented facts beyond the verified ones, and beats that repeat each other.
+Leaving a verified fact out or keeping it short is FINE - never ask for more facts or more detail.
 
 Return ONLY JSON: {{"score": 7, "one_topic": true, "hook_delivers": true, "mismatched_beats": [3],
 "problems": ["short concrete fix instruction", "..."]}}"""
 
 _COUNTDOWN_WORDS = {3: ("number 3", "number three"), 2: ("number 2", "number two"), 1: ("number 1", "number one")}
+
+
+def _low_thinking(model_name: str) -> Any:
+    return (types.ThinkingConfig(thinking_level="LOW") if "gemini-4" in model_name
+            else types.ThinkingConfig(thinking_budget=0))
 
 
 def countdown_problems(narrations: list[str]) -> list[str]:
@@ -1284,6 +1296,7 @@ def review_script(
     plan: list[dict[str, Any]],
     topic: dict[str, Any] | None,
     category: str,
+    length_variant: str = "short",
 ) -> dict[str, Any]:
     """Hard rules + one cheap UTILITY-model score. Returns {"ok", "score", "problems": [..]}."""
     sel = vision_data.get("selected_indices") or []
@@ -1294,6 +1307,11 @@ def review_script(
     angle = (topic or {}).get("angle") if isinstance(topic, dict) else None
     if angle == "top3":
         hard += countdown_problems(narrations)
+    max_words = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])["max_words"]
+    n_words = sum(len(n.split()) for n in narrations)
+    if n_words > max_words:
+        hard.append(f"The script has {n_words} words; the {length_variant} Short allows at most {max_words}. "
+                    "Shorten beats or drop the weakest one.")
     if chosen and _is_low_quality(chosen[-1]):
         hard.append(f"The final beat uses clip {sel[-1]}, which is dark or blurry. End on a bright, sharp clip "
                     "(any clip not marked LOW QUALITY).")
@@ -1318,7 +1336,8 @@ def review_script(
                 res = client.models.generate_content(
                     model=model_name, contents=prompt,
                     config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1,
-                                                       http_options=types.HttpOptions(timeout=90000)))
+                                                   thinking_config=_low_thinking(model_name),
+                                                   http_options=types.HttpOptions(timeout=90000)))
                 data = json.loads((getattr(res, "text", "") or "").strip())
                 score = max(1, min(10, int(round(float(data.get("score"))))))
                 llm_probs = [str(x).strip() for x in (data.get("problems") or []) if str(x).strip()][:5]
@@ -1340,6 +1359,95 @@ def review_script(
     return {"ok": ok, "score": score if score is not None else SCRIPT_REVIEW_MIN_SCORE,
             "scored_by_model": score is not None,
             "problems": hard + (llm_probs if (score or 10) < SCRIPT_REVIEW_MIN_SCORE else []), "hard": hard}
+
+
+REPAIR_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+
+REPAIR_PROMPT = """You are fixing a GTA 6 YouTube Short script that an editor rejected. Do NOT write a new script:
+keep every beat that has no problem word for word, and fix only what the editor lists.
+
+TOPIC: {topic}
+VERIFIED FACTS (state nothing else as fact): {facts}
+TITLE: {title}
+HOOK TEXT: {hook_text}
+
+CURRENT BEATS (beat. [clip index] what the clip shows | narration):
+{beats}
+
+EDITOR'S PROBLEMS:
+{problems}
+
+ALL CANDIDATE CLIPS (index: what it shows){extra}:
+{candidates}
+
+HOW TO FIX:
+- A beat that does not match its clip: either rewrite the narration so it talks about what that clip shows, or
+  move the beat to an unused candidate clip whose description fits the narration. Prefer the option that keeps
+  the topic. Each clip index at most once.
+- If a fact has no fitting clip, drop the fact (rewrite that beat about what is visible, still on topic).
+- Each narration {words} words, at most {max_words} words in total, {lo}-{hi} beats. The last beat is the payoff
+  and must not use a clip marked LOW QUALITY. No call to action, no like/subscribe.{countdown}
+- Change the title or hook text only if the editor says they do not deliver.
+- "visual_summary" = what that beat's clip shows (copy the candidate description).
+
+Return ONLY JSON: {{"title": "...", "hook_text": "...", "description": "...", "category": "{category}",
+"selected_indices": [...], "segments": [{{"index": 0, "visual_summary": "...", "narration": "..."}}, ...]}}"""
+
+
+def repair_script(
+    client: Any,
+    draft: dict[str, Any],
+    review: dict[str, Any],
+    plan: list[dict[str, Any]],
+    topic: dict[str, Any] | None,
+    category: str,
+    length_variant: str = "short",
+    target_clips: int = 10,
+) -> dict[str, Any] | None:
+    """Targeted, text-only fix of a rejected draft (cheap: no video). Returns a validated draft or None."""
+    if client is None:
+        return None
+    spec = LENGTH_VARIANTS.get(length_variant, LENGTH_VARIANTS["short"])
+    sel = draft.get("selected_indices") or []
+    segs = draft.get("segments") or []
+    beats = "\n".join(
+        f"{i}. [clip {sel[i] if i < len(sel) else '?'}] "
+        f"{(plan[sel[i]].get('desc') if i < len(sel) and 0 <= sel[i] < len(plan) else '') or sg.get('visual_summary', '')}"
+        f" | \"{sg.get('narration', '')}\""
+        for i, sg in enumerate(segs))
+    used = set(sel)
+    candidates = "\n".join(
+        f"{it['index']}: {it.get('desc') or '(no description)'}"
+        + ("  [LOW QUALITY]" if _is_low_quality(it) else "") + ("  (used)" if it["index"] in used else "")
+        for it in plan)
+    angle = (topic or {}).get("angle") if isinstance(topic, dict) else None
+    facts = (topic or {}).get("facts") if isinstance(topic, dict) else None
+    prompt = REPAIR_PROMPT.format(
+        topic=((topic or {}).get("topic") if isinstance(topic, dict) else None) or f"(free topic, {category} clips)",
+        facts="; ".join(facts) if facts else "(none - describe only what the clips show)",
+        title=draft.get("title", ""), hook_text=draft.get("hook_text", ""), beats=beats,
+        problems="\n".join(f"- {p_}" for p_ in review.get("problems") or []) or "- Make every beat match its clip.",
+        extra="", candidates=candidates, words=spec["words"], max_words=spec["max_words"],
+        lo=spec["beats"][0], hi=min(target_clips, len(plan)), category=category,
+        countdown=("\n- Keep the countdown: " + _countdown_plan(length_variant)) if angle == "top3" else "")
+    for model_name in REPAIR_MODELS:
+        try:
+            res = client.models.generate_content(
+                model=model_name, contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4,
+                                                   thinking_config=_low_thinking(model_name),
+                                                   http_options=types.HttpOptions(timeout=90000)))
+            fixed = _parse_and_validate_vision_json(
+                getattr(res, "text", "") or "", expected_count=len(sel) or min(target_clips, len(plan)),
+                fallback_category=category, candidate_count=len(plan),
+                min_selected=min(spec["beats"][0], len(plan)), max_selected=min(target_clips, len(plan)))
+            print(f"   [Oprava] cilena oprava scenare pres {model_name}.", flush=True)
+            return fixed
+        except Exception as exc:
+            if is_billing_exhausted(str(exc)):
+                raise BillingExhaustedError(f"Gemini kredit vycerpan (402) pri oprave scenare: {str(exc)[:160]}")
+            print(f"   [Oprava] {model_name} selhal: {str(exc)[:120]}", flush=True)
+    return None
 
 
 def _upload_and_wait_active(client: genai.Client, video_path: str, timeout_sec: float = 60.0):
@@ -2089,37 +2197,54 @@ def create_narrated_video_sequence(
     # Script review BEFORE any TTS money is spent: score < 7 or a broken hard rule -> regenerate (max 2x),
     # with the editor's problems fed back to the scriptwriter. The best draft wins if none passes.
     best: tuple[Any, ...] | None = None
-    revision_note = ""
-    for attempt in range(1 + SCRIPT_REVIEW_RETRIES):
-        draft, draft_model = analyze_video_with_gemini(
-            client=client,
-            montage_raw_path=montage_raw_path,
-            plan=plan,
-            mode=effective_mode,
-            category=selected_category,
-            recent_titles=recent_titles,
-            temp_dir=temp_dir,
-            run_id=f"{run_id}_r{attempt}",
-            target_clips=target_clips,
-            topic=topic,
-            learning_text=learning_text,
-            length_variant=length_variant,
-            blocked_title_patterns=blocked_patterns,
-            revision_note=revision_note,
-        )
-        review = review_script(client, draft, plan, topic, selected_category)
-        rank = (review["ok"], not review["hard"], review["score"])
+
+    def _vision_draft(tp: Any, tag: str, note: str = "") -> tuple[dict[str, Any], str]:
+        return analyze_video_with_gemini(
+            client=client, montage_raw_path=montage_raw_path, plan=plan, mode=effective_mode,
+            category=selected_category, recent_titles=recent_titles, temp_dir=temp_dir, run_id=f"{run_id}_{tag}",
+            target_clips=target_clips, topic=tp, learning_text=learning_text, length_variant=length_variant,
+            blocked_title_patterns=blocked_patterns, revision_note=note)
+
+    def _consider(draft: dict[str, Any], model: str, tp: Any = None) -> dict[str, Any]:
+        nonlocal best
+        rv = review_script(client, draft, plan, tp if tp is not None else topic, selected_category, length_variant)
+        rank = (rv["ok"], not rv["hard"], rv["score"])
         if best is None or rank > best[0]:
-            best = (rank, draft, draft_model, review)
+            best = (rank, draft, model, rv)
+        return rv
+
+    # 1 Vision draft, then up to SCRIPT_REVIEW_RETRIES targeted text-only repairs of the best draft (Dec 2-3:
+    # full regenerations from a problem list scored 4 -> 5 -> 5 and two slots were skipped).
+    draft, draft_model = _vision_draft(topic, "r0")
+    review = _consider(draft, draft_model)
+    for attempt in range(SCRIPT_REVIEW_RETRIES):
         if review["ok"]:
             break
-        if attempt < SCRIPT_REVIEW_RETRIES:
-            print(f"   [Kontrola] scenar neprosel (pokus {attempt + 1}/{1 + SCRIPT_REVIEW_RETRIES}) - generuji znovu.",
-                  flush=True)
-            revision_note = "\n".join(f"- {p_}" for p_ in review["problems"]) or "- Make the script tighter."
+        print(f"   [Kontrola] scenar neprosel (pokus {attempt + 1}/{1 + SCRIPT_REVIEW_RETRIES}) - cilena oprava.",
+              flush=True)
+        _, base_draft, base_model, base_review = best
+        fixed = repair_script(client, base_draft, base_review, plan, topic, selected_category, length_variant,
+                              target_clips)
+        if fixed is None:
+            break
+        review = _consider(fixed, base_model)
+    # Last resort: one fresh Vision draft with NO fixed topic - the writer finds the story the clips really show
+    # (Dec 3: "Banshee showroom" trend could not be shown by any clip, a watch_closely version of it failed too).
+    if not best[3]["ok"] and isinstance(topic, dict):
+        print("   [Kontrola] posledni pokus: novy scenar bez pevneho tematu (pribeh z toho, co klipy ukazuji).",
+              flush=True)
+        vis_topic = {"topic": f"whatever ONE {selected_category} topic these clips show best", "angle": "watch_closely",
+                     "category": selected_category, "facts": [], "hook_fact": None, "source": "pool"}
+        try:
+            d_, m_ = _vision_draft(vis_topic, "rv")
+            _consider(d_, m_, vis_topic)
+        except Exception as exc:
+            if isinstance(exc, BillingExhaustedError) or is_billing_exhausted(str(exc)):
+                raise
+            print(f"   [Kontrola] posledni pokus selhal: {str(exc)[:120]}", flush=True)
     _, vision_data, model_used, final_review = best
     if not final_review["ok"]:
-        print(f"   [Kontrola] ani po {SCRIPT_REVIEW_RETRIES} opravach scenar neprosel; beru nejlepsi verzi "
+        print(f"   [Kontrola] ani po opravach scenar neprosel; beru nejlepsi verzi "
               f"(skore {final_review['score']}).", flush=True)
     vision_data["title"] = ensure_fresh_title(
         client, vision_data.get("title", ""), history,

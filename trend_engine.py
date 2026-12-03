@@ -72,7 +72,9 @@ The Short uses the angle: {angle_desc}
 {angle_need}
 Rules: only facts confirmed by at least one source (Rockstar, gaming press, wikis, Reddit with evidence); no story
 spoilers, no leaks or rumours, no GTA Online exploits. Each fact max 20 words, specific (names, numbers, what you
-press/see), and it must be something generic gameplay footage of "{category}" could illustrate.
+what you see happen), and it must be something generic gameplay footage of "{category}" visibly SHOWS:
+what cars, police, NPCs, weather, water, weapons or the city DO on screen. No button inputs, menus, phone apps,
+HUD/map details or settings - the Short only has gameplay clips and the editor rejects facts they cannot show.
 
 Return JSON inside a ```json code block: {{"facts": ["...", "...", "..."], "hook_fact": "most surprising fact, max 15 words"}}"""
 
@@ -162,6 +164,8 @@ The Short will be illustrated with GENERIC gameplay clips of one category (drivi
 city streets) - NOT with footage of a specific location, menu, code or mission. Rate each topic with
 "visual_fit" 1-5: 5 = any clip of that category shows it well (e.g. police chase behaviour),
 1 = needs a specific spot/menu/screen we do not have (e.g. a keypad code, a patch notes list).
+Be strict: a specific named place, shop, vehicle model, mission, phone app, trophy, money total or patch is 1-2,
+because generic clips cannot show it. Only behaviour/physics/atmosphere that ANY clip of the category shows is 4-5.
 
 Return 6-10 topics as JSON inside a ```json code block, exactly this shape:
 {{"topics": [{{
@@ -498,7 +502,7 @@ def choose_topic(
         if clip_counts.get(t["category"], 0) < min_clips or blocked(t, recent_topics_72):
             continue
         fit = int(t.get("visual_fit", 0) or 0)
-        if fit < 3:
+        if fit < 4:  # Dec 3: fit-3 trend "GTA 3 Banshee Showroom" could not be shown by any clip -> QA fail
             continue  # cached trends from before the visual_fit filter, or topics our clips can't show
         if t.get("source") == "unverified":
             base = 1.0  # no web sources -> same weight as an evergreen topic
