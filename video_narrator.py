@@ -1252,6 +1252,22 @@ Return ONLY JSON: {{"score": 7, "one_topic": true, "hook_delivers": true, "misma
 _COUNTDOWN_WORDS = {3: ("number 3", "number three"), 2: ("number 2", "number two"), 1: ("number 1", "number one")}
 
 
+def repeated_beats(chosen: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """(beat, earlier beat) pairs that show the same footage. Allowed: the breakdown slow-mo replay of the
+    previous beat's clip (intentional detail shot)."""
+    first: dict[str, int] = {}
+    out = []
+    for i, c in enumerate(chosen):
+        name = c.get("clip_name")
+        if name in first:
+            j = first[name]
+            if not (c.get("effect") == "breakdown_slowmo" and i == j + 1):
+                out.append((i, j))
+        else:
+            first[name] = i
+    return out
+
+
 def _low_thinking(model_name: str) -> Any:
     return (types.ThinkingConfig(thinking_level="LOW") if "gemini-4" in model_name
             else types.ThinkingConfig(thinking_budget=0))
@@ -1315,6 +1331,9 @@ def review_script(
     if chosen and _is_low_quality(chosen[-1]):
         hard.append(f"The final beat uses clip {sel[-1]}, which is dark or blurry. End on a bright, sharp clip "
                     "(any clip not marked LOW QUALITY).")
+    for i_, j_ in repeated_beats(chosen):
+        hard.append(f"Beat {i_} shows the same footage as beat {j_} (viewers notice repeats). Move beat {i_} to "
+                    "a different candidate clip that is not marked (used) or (same footage as ...).")
     if chosen:
         n_unique = len({c["clip_name"] for c in chosen})
         if n_unique < max(4, (len(chosen) + 1) // 2):
@@ -1415,10 +1434,15 @@ def repair_script(
         f"{(plan[sel[i]].get('desc') if i < len(sel) and 0 <= sel[i] < len(plan) else '') or sg.get('visual_summary', '')}"
         f" | \"{sg.get('narration', '')}\""
         for i, sg in enumerate(segs))
-    used = set(sel)
+    used_names = {plan[i]["clip_name"] for i in sel if 0 <= i < len(plan)}
+    first_idx: dict[str, int] = {}
+    for it in plan:
+        first_idx.setdefault(it["clip_name"], it["index"])
     candidates = "\n".join(
         f"{it['index']}: {it.get('desc') or '(no description)'}"
-        + ("  [LOW QUALITY]" if _is_low_quality(it) else "") + ("  (used)" if it["index"] in used else "")
+        + ("  [LOW QUALITY]" if _is_low_quality(it) else "")
+        + (f"  (same footage as {first_idx[it['clip_name']]})" if first_idx[it["clip_name"]] != it["index"] else "")
+        + ("  (used)" if it["clip_name"] in used_names else "")
         for it in plan)
     angle = (topic or {}).get("angle") if isinstance(topic, dict) else None
     facts = (topic or {}).get("facts") if isinstance(topic, dict) else None
@@ -2253,6 +2277,24 @@ def create_narrated_video_sequence(
         "Look closely at every GTA 6 detail in this clip! What caught your eye first?"
 
     selected_indices = vision_data.get("selected_indices") or list(range(min(target_clips, len(plan))))
+    # Guard (Dec 3: the same clip in beats 0 and 2 of one Short): move a repeated beat to the most similar
+    # unused, not dark/blurry candidate. Free, deterministic; the review normally fixes it before this.
+    selected_indices = list(selected_indices)
+    for i_, j_ in repeated_beats([plan[i] for i in selected_indices]):
+        rep_clip = plan[selected_indices[i_]]
+        in_use = {plan[k]["clip_name"] for k in selected_indices}
+        spare = [c for c in plan if c["clip_name"] not in in_use and not _is_low_quality(c)]
+        if not spare:
+            break
+        want = set(re.findall(r"[a-z]{4,}", str(rep_clip.get("desc", "")).lower()))
+        best_c = max(spare, key=lambda c: (c.get("category") == rep_clip.get("category"),
+                                           len(want & set(re.findall(r"[a-z]{4,}", str(c.get("desc", "")).lower())))))
+        print(f"   [Klipy] beat {i_} opakoval klip z beatu {j_} -> {best_c['clip_name']}", flush=True)
+        selected_indices[i_] = best_c["index"]
+        segs_ = vision_data.get("segments") or []
+        if i_ < len(segs_) and best_c.get("desc"):
+            segs_[i_]["visual_summary"] = best_c["desc"]
+    vision_data["selected_indices"] = selected_indices
     chosen_plan = [plan[i] for i in selected_indices]
     # Guard (Car Damage, Dec 1: 8 beats on ONE clip, 15 views): never render a Short that is mostly one clip.
     n_unique = len({p_["clip_name"] for p_ in chosen_plan})
