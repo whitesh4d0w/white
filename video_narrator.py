@@ -1245,7 +1245,9 @@ BEATS (each beat is spoken over one gameplay clip; "clip shows" comes from an in
 Score 1-10 (10 = ready to publish; 9-10 only if a real viewer would not notice it was written by AI). Judge mainly:
 1. ONE TOPIC: every beat serves the same single topic (no unrelated detours, no generic filler).
 2. HOOK DELIVERS: the title, hook text and first beat promise something, and the beats really deliver it
-   (e.g. "3 tips" -> three real, concrete tips; "GTA 5 vs 6" -> real differences).
+   (e.g. "3 tips" -> three real, concrete tips; "GTA 5 vs 6" -> real differences). The TITLE must describe
+   the WHOLE video: a countdown of three different details needs a title about all three, not about one of them
+   (title about one point of a list = score 6 at most).
 3. BEAT FITS CLIP: each narration fits its clip's subject and kind of action (a driving tip over a driving clip
    fits; a beat about boats, menus or phone apps over a car clip does not). The clip does not have to prove every
    detail of a verified fact. A beat that names a mechanic the clip clearly cannot show is a mismatch.
