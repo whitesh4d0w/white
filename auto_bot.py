@@ -992,6 +992,8 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
     return True
 
 def _build_header_title(category: str) -> str:
+    if category == "moments":
+        return "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | NO FILTER"
     clean_cat = (category or "city").replace("_", " ").upper()
     return f"{{\\c&H0000F5FF&}}GTA 6{{\\c&H00FFFFFF&}} | {clean_cat}"
 
@@ -1376,6 +1378,17 @@ def _run_cycle_locked(
     except Exception as e:
         print(f"⚠️ Volba délky selhala ({e}), použiji SHORT.")
     print(f"⏱️ Délková varianta: {length_variant.upper()} (váhy: {(learning or {}).get('length_weights', {})})")
+    # MOMENTS format (game dialogue as the payoff, moments_video.py): every other video while it is tested.
+    use_moments = False
+    if mode == "auto" and length in ("auto", "moments"):
+        try:
+            import moments_video
+            use_moments = (moments_video.available(history) if length == "moments"
+                           else moments_video.want_moments(history, learning))
+        except Exception as e:
+            print(f"⚠️ Format MOMENTY nedostupny: {e}")
+    if use_moments:
+        print("🎬 Format: MOMENTY (hlasky ze hry jako pointa)")
     cta_line = ""
 
     temp_artifacts = []
@@ -1393,13 +1406,24 @@ def _run_cycle_locked(
             learning_text=(learning or {}).get("text"),
             length_variant=length_variant,
         )
-        try:
-            narrated = create_narrated_video_sequence(**narrate_kwargs)
-        except LowClipVarietyError as var_err:
-            # One clip repeated over most beats flops (Car Damage, 15 views). One retry as a NEWS multicut.
-            print(f"⚠️ Malo ruznych klipu ({var_err}) - zkousim znovu v rezimu NEWS.")
-            narrate_kwargs["mode"] = "news"
-            narrated = create_narrated_video_sequence(**narrate_kwargs)
+        if use_moments:
+            try:
+                import moments_video
+                narrated = moments_video.create_moments_video(BROLL_DIR, TEMP_DIR, history, voice="Orion", api_key=key)
+                topic = {"topic": narrated["title"], "angle": "moments", "source": "moments", "category": "moments"}
+            except BillingExhaustedError:
+                raise
+            except Exception as m_err:
+                print(f"⚠️ Format MOMENTY selhal ({str(m_err)[:200]}) - delam klasicke video.")
+                narrated = None
+        if narrated is None:
+            try:
+                narrated = create_narrated_video_sequence(**narrate_kwargs)
+            except LowClipVarietyError as var_err:
+                # One clip repeated over most beats flops (Car Damage, 15 views). One retry as a NEWS multicut.
+                print(f"⚠️ Malo ruznych klipu ({var_err}) - zkousim znovu v rezimu NEWS.")
+                narrate_kwargs["mode"] = "news"
+                narrated = create_narrated_video_sequence(**narrate_kwargs)
         length_variant = narrated.get("length_variant", length_variant)
         cta_line = narrated.get("cta_line", "")
         hook_text = narrated.get("hook_text", "")
@@ -1438,7 +1462,7 @@ def _run_cycle_locked(
         whisper_dur = transcribe_and_make_subtitles(
             audio_path, ass_path, header_title=header_title, hook_text=narrated.get("hook_text", ""),
             # subtitle text = the script (Whisper only times the words: no "Vise City")
-            script_segments=segments,
+            script_segments=narrated.get("subtitle_segments") or segments,
         )
         if total_dur <= 0.0:
             total_dur = whisper_dur
@@ -1565,7 +1589,7 @@ if __name__ == "__main__":
     p.add_argument("--dry-run", action="store_true", help="Vyrenderovat video lokálně bez uploadu")
     p.add_argument("--no-upload", action="store_true", help="Alias pro --dry-run: přeskočit upload na YouTube/TikTok")
     p.add_argument("--mode", default="auto", choices=["auto", "news", "breakdown"], help="Režim videa: news (multicut faktů), breakdown (rozbor konkrétní scény se slow-mo zoomem), nebo auto")
-    p.add_argument("--length", default="auto", choices=["auto", "short", "long"],
+    p.add_argument("--length", default="auto", choices=["auto", "short", "long", "moments"],
                    help="Délka: short (~30 s), long (~50 s), auto = střídání podle historie a analytiky")
     args = p.parse_args()
     run_cycle(schedule=args.schedule, privacy=args.privacy, dry_run=args.dry_run, mode=args.mode,

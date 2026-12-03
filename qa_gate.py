@@ -22,7 +22,7 @@ from typing import Any
 BASE_DIR = Path(__file__).resolve().parent
 QA_LOG = BASE_DIR / "qa_log.jsonl"
 MIN_SCRIPT_SCORE = 7
-LENGTH_BOUNDS = {"short": (20.0, 42.0), "long": (36.0, 62.0)}  # seconds, incl. the CTA outro
+LENGTH_BOUNDS = {"short": (20.0, 42.0), "long": (36.0, 62.0), "moments": (25.0, 62.0)}  # seconds, incl. the CTA outro
 
 
 def _probe(path: str) -> dict[str, Any]:
@@ -73,6 +73,8 @@ def check(narrated: dict[str, Any], out_path: str, broll_dir: str) -> tuple[bool
         idx = {}
     bad_subs, untagged = [], []
     for name in narrated.get("used_clips") or []:
+        if str(name).startswith("moment_"):
+            continue  # game-dialogue moments: subtitles are cropped at harvest (sub_crop), audio is the point
         info = idx.get(name)
         if not info or "has_subtitles" not in info:
             untagged.append(name)

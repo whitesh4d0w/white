@@ -36,7 +36,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
 MIN_AGE_HOURS = 36
-LENGTH_VARIANTS = ("short", "long")
+LENGTH_VARIANTS = ("short", "long", "moments")  # moments = game-dialogue format (moments_video.py)
 LONG_FROM_SEC = 40.0  # older videos without a stored variant are classified by their duration
 
 
@@ -232,7 +232,7 @@ def choose_length_variant(history: list[dict] | None, learning: dict[str, Any] |
     import random
 
     recent = [length_variant_of(e) for e in (history or []) if isinstance(e, dict)]
-    recent = [v for v in recent if v]
+    recent = [v for v in recent if v in ("short", "long")]  # the moments format is chosen separately
     last = recent[-1] if recent else None
     other = {"short": "long", "long": "short"}
     weights = (learning or {}).get("length_weights") or {}

@@ -54,6 +54,10 @@ def align_script_words(script_segments: list, whisper_words: list) -> list:
     """
     out = []
     for seg in script_segments or []:
+        if seg.get("timed_words"):  # already timed (game dialogue from the moments harvest): no Whisper guess
+            out.extend({"start": float(w["start"]), "end": float(w["end"]), "word": str(w["word"]).upper()}
+                       for w in seg["timed_words"] if _norm_word(str(w.get("word", ""))))
+            continue
         try:
             s0, s1 = float(seg["start_time"]), float(seg["end_time"])
         except (KeyError, TypeError, ValueError):
