@@ -202,6 +202,8 @@ def rate_windows(client, wins: list[dict[str, Any]], batch: int = 60) -> list[di
                                                        thinking_config=_low_thinking(model),
                                                        http_options=types.HttpOptions(timeout=180000)))
                 data = json.loads((getattr(res, "text", "") or "").strip())
+                if isinstance(data, list):  # flash-lite sometimes returns the bare list
+                    data = {"moments": data}
                 for m in data.get("moments") or []:
                     try:
                         k = int(m.get("id"))
