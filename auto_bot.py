@@ -1490,7 +1490,7 @@ def _run_cycle_locked(
                 pass
         else:
             print(f"⚠️ Video {os.path.basename(out_path)} ponecháno na disku, protože YouTube upload nevrátil URL.")
-    else:
+    elif dry_run or no_upload:
         print("[DRY RUN / NO UPLOAD] Nahrávání přeskočeno, video zachováno.")
         if narrated is not None:  # dry run that passed QA: log it (no Discord message)
             _report(dry_run=True, ok=True, slot=schedule, title=title, metrics=qa_metrics)
