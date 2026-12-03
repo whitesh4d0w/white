@@ -9,6 +9,9 @@ PY=$BOT/venv/bin/python3
 STATE=$BOT/ops/agent/state
 mkdir -p "$STATE"
 cd "$BOT" || exit 1
+# A real auto_bot process (python ... auto_bot.py). A bare 'auto_bot.py' also matched the ops agent itself,
+# whose prompt on the command line mentions the file.
+BOT_PROC='^[^ ]*python[0-9.]*( -[A-Za-z]+)* [^ ]*auto_bot\.py'
 
 redact() {
   sed -E -e 's#https://(ptb\.|canary\.)?discord(app)?\.com/api/webhooks/[^[:space:]]+#[skryto]#g' \
@@ -30,7 +33,7 @@ case "$cmd" in
     echo "== cas: $(date '+%F %T %Z')"
     echo "== cron sluzba: $(systemctl is-active cron)"
     echo "== crontab (GTA radky):"; crontab -l 2>/dev/null | grep -E 'gta6|morning_summary|ops/agent' | redact
-    echo "== bezici auto_bot: $(pgrep -fc 'auto_bot.py' || true)"
+    echo "== bezici auto_bot: $(pgrep -fc "$BOT_PROC" || true)"
     echo "== disk: $(df -h "$BOT" | tail -1 | awk '{print $4" volno ("$5" pouzito)"}')"
     echo "== output/: $(ls "$BOT"/output/*.mp4 2>/dev/null | wc -l) videi, temp/: $(du -sh "$BOT/temp" 2>/dev/null | cut -f1)"
     echo "== Gemini rozpocet:"; $PY gemini_client.py 2>&1 | redact | tail -n 6
@@ -62,7 +65,7 @@ for r in qa_gate.read_log($H):
 import json; d=json.load(open('trends.json'))
 for t in d.get('topics', []): print('-', t.get('category'), t.get('angle'), t.get('topic'))" 2>&1 | redact ;;
   restart)
-    if pgrep -f 'auto_bot.py' >/dev/null; then echo "auto_bot prave bezi - restart neprovadim."; exit 1; fi
+    if pgrep -f "$BOT_PROC" >/dev/null; then echo "auto_bot prave bezi - restart neprovadim."; exit 1; fi
     systemctl restart cron && echo "cron restartovan: $(systemctl is-active cron)"
     [ -f "$BOT/temp/auto_bot.lock" ] && rm -f "$BOT/temp/auto_bot.lock" && echo "stary lockfile odstranen"
     ;;
@@ -117,7 +120,7 @@ t = load_tuning(); print('OK, platne:', json.dumps(t, ensure_ascii=False)); prin
     ;;
   autofix-dryrun)  # autofix-dryrun [short|long] - full render of the auto-fixes code, never uploads, 1x/day
     L=${1:-short}; [[ "$L" =~ ^(short|long)$ ]] || L=short
-    if pgrep -f 'auto_bot.py' >/dev/null; then echo "jiny auto_bot bezi - zkus pozdeji"; exit 1; fi
+    if pgrep -f "$BOT_PROC" >/dev/null; then echo "jiny auto_bot bezi - zkus pozdeji"; exit 1; fi
     once_per autofix_dryrun $((20*3600)) || exit 1
     for d in downloads music assets/sfx assets/cta; do
       [ -e "$FIX/$d" ] || { mkdir -p "$(dirname "$FIX/$d")"; ln -s "$BOT/$d" "$FIX/$d"; }

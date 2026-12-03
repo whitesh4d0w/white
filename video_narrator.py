@@ -1863,6 +1863,12 @@ def synthesize_script_audio(
             _normalize_audio_to_frame_aligned_wav(seg_path, seg_path + ".n.wav")
             os.replace(seg_path + ".n.wav", seg_path)
             out.append((seg_path, _trim_edge_silence(seg_path)))
+            # The TTS sometimes inserts junk (repeats, long gaps) that lands inside one beat (21 s for 7 words).
+            n_words = len(texts[b].split())
+            if out[-1][1] > 2.0 + 0.7 * n_words:
+                print(f"      [TTS] beat {b} je podezrele dlouhy ({out[-1][1]:.1f} s na {n_words} slov) - TTS po beatech.",
+                      flush=True)
+                return None
         print(f"      [TTS] cely scenar 1 volanim, rozdeleno na {len(out)} beatu.", flush=True)
         return out
     except Exception as exc:
