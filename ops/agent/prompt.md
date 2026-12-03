@@ -22,9 +22,14 @@ STEPS
    Keep auto_bot.py CRLF. Smallest fix that solves the observed failure; no refactors, no new features.
 4. NEVER: publish or upload anything, run auto_bot.py yourself, read or mention secrets (.env, tokens, webhook),
    change cron, delete clips or history, spend money beyond one dry run.
-5. Finish with exactly ONE Discord report: `ops/agent/tools.sh notify "<text>"` (Czech WITHOUT diacritics, max ~1500 chars, no & ; | < > characters):
-   - first line: `🛠️ Denni kontrola: OK` or `🛠️ Denni kontrola: N problemu`
-   - what happened in the last 24 h (uploads, skipped slots + reason)
-   - what you did (restart/retag/cleanup/tuning/auto-fix with commit id and dry-run result)
-   - `❓` lines for anything unclear or needing the owner's decision (e.g. credits, licences, a fix you
-     were not sure about, anything outside your permissions). If unsure - ask, do not act.
+5. Discord ONLY when the owner must know: a slot was skipped or failed and you could not fix it, a problem
+   repeats, the budget is in trouble, or something needs a decision that is big or hard to reverse (deleting
+   several files, a 200+ line change, licences, money). Everything fine or fixed by you -> NO Discord message
+   (the owner asked for silence when things work); just end with a short plain-text summary (it goes to the
+   agent log). If you do notify: exactly ONE message, `ops/agent/tools.sh notify "<text>"` (Czech WITHOUT
+   diacritics, max ~1500 chars, no & ; | < > characters):
+   - first line: `🛠️ Denni kontrola: N problemu`
+   - what went wrong (slot + reason), what you already did (commit ids, dry-run result)
+   - `❓` lines only for what the owner really has to decide.
+   Your auto-fixes commits are reviewed and merged by Claude in the next interactive session; do not ask the
+   owner to approve them.

@@ -1200,7 +1200,7 @@ def _report(dry_run: bool, ok: bool, slot, title, url: str = "", reasons: list =
         if "cost_equiv_czk" in m:
             details += f" | Gemini {m['cost_paid_czk']:.2f} Kc (tokeny v hodnote {m['cost_equiv_czk']:.2f} Kc)"
         if ok:
-            notifier.notify_success(title or "?", url, details)
+            pass  # owner's wish (2026-12-03): no Discord message for a normal upload, only for problems
         else:
             notifier.notify_failure("; ".join(reasons or ["neznamy duvod"])[:900],
                                     (f"'{title}' | " if title else "") + details)
