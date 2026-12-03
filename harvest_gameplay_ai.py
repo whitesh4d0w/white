@@ -40,6 +40,10 @@ from clip_index import TagStats, tag_frames, update_index
 import action_score
 
 MIN_FREE_GB_FOR_FULL = 12.0
+# SDR H.264 first: "best mp4" picked the 10-bit HDR stream of HDR uploads (NoAnnoyingCommentary, Dec 3) ->
+# every frame measured "white" and the clips would look washed out without tone mapping.
+VIDEO_FORMAT = ("bestvideo[height<=1080][vcodec^=avc1]/bestvideo[height<=1080][dynamic_range=SDR]"
+                "/bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]")
 
 # --------------------------------------------------------------------------- helpers
 
@@ -126,7 +130,7 @@ def download_full(url: str, out_base: Path) -> Path | None:
     print("    ⬇️ Stahuji cele video (jen obraz, max 1080p)...")
     res = subprocess.run([
         "yt-dlp", "--no-playlist", "--ffmpeg-location", FFMPEG_BIN,
-        "-f", "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]",
+        "-f", VIDEO_FORMAT,
         "-o", str(out_base) + ".%(ext)s", "--force-overwrites", url,
     ])
     files = sorted(TEMP_DIR.glob(out_base.name + ".*"), key=lambda p: p.stat().st_size, reverse=True)
@@ -163,7 +167,7 @@ def download_section(url: str, start: float, duration: float, out: Path) -> bool
     res = _run([
         "yt-dlp", "--ffmpeg-location", FFMPEG_BIN,
         "--download-sections", f"*{_hms(start)}-{_hms(start + duration + 1)}",
-        "-f", "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/best[height<=1080]",
+        "-f", VIDEO_FORMAT + "/best[height<=1080]",
         "-o", str(out), "--force-overwrites", url,
     ], timeout=300)
     return res.returncode == 0 and out.exists() and out.stat().st_size > 100000
