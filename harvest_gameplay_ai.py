@@ -13,6 +13,10 @@ Pipeline:
      so the bot can later find footage that matches the topic.
   5. Crop the accepted candidates to 9:16 (no audio) into downloads/broll/.
 
+Action score (full mode, default on, `--no-action` = old even spacing): action_score.py ranks windows locally
+(continuous camera without cuts = gameplay, not cutscene; motion; loudness), near-duplicates of library clips are
+dropped by dHash. Dec 3 test: even spacing ~50 % gameplay, action score ~80 % (rest dropped by the AI tagger).
+
 Usage (same as before, new options are optional):
   venv/bin/python3 -u harvest_gameplay_ai.py --url URL --clips 30
   venv/bin/python3 -u harvest_gameplay_ai.py --url URL --clips 30 --mode sections
@@ -33,6 +37,7 @@ FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
 from clip_index import TagStats, tag_frames, update_index
+import action_score
 
 MIN_FREE_GB_FOR_FULL = 12.0
 
@@ -95,6 +100,8 @@ def local_prefilter(src: str, at: float, duration: float) -> str | None:
     yavg = [float(x) for x in re.findall(r"lavfi\.signalstats\.YAVG=([\d.]+)", log)]
     if yavg and (sum(yavg) / len(yavg)) < 28:  # 16 = video black (limited range)
         return "dark"
+    if yavg and (sum(yavg) / len(yavg)) > 215:  # white fade / flash between scenes
+        return "white"
     return None
 
 
@@ -128,6 +135,30 @@ def download_full(url: str, out_base: Path) -> Path | None:
     return files[0]
 
 
+def download_audio(url: str, out_base: Path) -> Path | None:
+    """Audio only (small, ~60 MB/h) for the action score; failure is fine (motion-only score)."""
+    res = subprocess.run(["yt-dlp", "--no-playlist", "-q", "--no-warnings", "-f", "bestaudio[abr<=160]/bestaudio",
+                          "-o", str(out_base) + ".%(ext)s", "--force-overwrites", url])
+    files = sorted(TEMP_DIR.glob(out_base.name + ".*"), key=lambda p: p.stat().st_size, reverse=True)
+    return files[0] if res.returncode == 0 and files else None
+
+
+def plan_action_windows(video: Path, audio: Path | None, start_t: float, end_t: float, n: int,
+                        clip_duration: float, min_gap: float) -> list[dict]:
+    """Local action score (action_score.py): continuous camera (no cut within 8 s), not static, motion +
+    loudness. Returns windows sorted by time, each with 't' and 'score'."""
+    print("    🔎 Hledam akci (pohyb kamery, strihy, hlasitost; lokalne, zdarma)...", flush=True)
+    t0 = time.time()
+    motion = action_score.motion_series(str(video))
+    au = action_score.audio_series(str(audio)) if audio else None
+    wins = action_score.window_scores(motion, au, start_t, end_t, clip_duration)
+    picked = action_score.pick_windows(wins, n, min_gap)
+    print(f"    -> {len(wins)} oken: {sum(w['cut'] for w in wins)} u strihu/cutsceny, "
+          f"{sum(w['static'] for w in wins)} statickych | vybrano {len(picked)} nejakcnejsich "
+          f"(odstup {min_gap:.0f} s, {time.time() - t0:.0f} s)")
+    return picked
+
+
 def download_section(url: str, start: float, duration: float, out: Path) -> bool:
     res = _run([
         "yt-dlp", "--ffmpeg-location", FFMPEG_BIN,
@@ -140,7 +171,7 @@ def download_section(url: str, start: float, duration: float, out: Path) -> bool
 
 def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, mode: str = "full",
                      oversample: float = 0.0, until: float = 0.95, batch: int = 20, keep_source: bool = False,
-                     want: list[str] | None = None, min_gap: float = 15.0):
+                     want: list[str] | None = None, min_gap: float = 15.0, action: bool = True):
     """
     want:    keep only these categories (e.g. ["police", "water", "heist"]); everything else is tagged
              but thrown away. Use a high --oversample, the wanted scenes are rare.
@@ -183,7 +214,8 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
     work = TEMP_DIR / f"harvest_{source_id}_{ts_now}"
     work.mkdir(parents=True, exist_ok=True)
     full_src: Path | None = None
-    stats = {"letterbox": 0, "dark": 0, "ai_cutscene": 0, "download_fail": 0, "unwanted": 0, "too_close": 0}
+    stats = {"letterbox": 0, "dark": 0, "white": 0, "duplicate": 0, "ai_cutscene": 0, "download_fail": 0,
+             "unwanted": 0, "too_close": 0}
     saved: list[str] = []
 
     try:
@@ -195,8 +227,25 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
                 print("❌ Stazeni celeho videa selhalo, zkus --mode sections.")
                 return
             print(f"    ✅ Stazeno: {full_src.stat().st_size / 1e9:.2f} GB")
+            if action:
+                audio_src = download_audio(url, TEMP_DIR / f"audio_{source_id}_{ts_now}")
+                try:
+                    gap = max(min_gap, 20.0)
+                    wins = plan_action_windows(full_src, audio_src, start_t, end_t + clip_duration, n_cand,
+                                               clip_duration, gap)
+                finally:
+                    if audio_src and audio_src.exists():
+                        audio_src.unlink()
+                if len(wins) >= max(3, num_clips // 2):
+                    timestamps = [w["t"] for w in wins]
+                    scores = {w["t"]: w["score"] for w in wins}
+                else:
+                    print("    ⚠️ Malo akcnich oken - pouzivam rovnomerne rozlozeni.")
+                    scores = {}
+            else:
+                scores = {}
             for i, t in enumerate(timestamps):
-                cands.append({"t": t, "src": str(full_src), "i": i})
+                cands.append({"t": t, "src": str(full_src), "i": i, "action": scores.get(t)})
         else:
             for i, t in enumerate(timestamps):
                 sec = work / f"sec_{i:04d}.mp4"
@@ -218,7 +267,24 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
             if extract_frame(c["src"], c["t"] + clip_duration / 2.0, frame):
                 c["frame"] = frame
                 kept.append(c)
-        print(f"    -> zbyva {len(kept)} (letterbox: {stats['letterbox']}, tma: {stats['dark']})")
+        print(f"    -> zbyva {len(kept)} (letterbox: {stats['letterbox']}, tma: {stats['dark']}, "
+              f"bile: {stats['white']})")
+
+        # ---- 2b) near-duplicates of library clips or of each other (dHash, free)
+        known = [hs for hs in action_score.library_hashes(BROLL_DIR).values() if hs]
+        uniq = []
+        for c in kept:
+            hs = [h for h in (action_score.dhash(c["src"], c["t"] + off) for off in (0.8, 3.2)) if h is not None]
+            if hs and action_score.is_duplicate(hs, known):
+                stats["duplicate"] += 1
+                continue
+            c["hashes"] = hs
+            known.append(hs)
+            uniq.append(c)
+        kept = uniq
+        if any(c.get("action") is not None for c in kept):
+            kept.sort(key=lambda c: -(c.get("action") or 0))  # the most action first: tagging stops at num_clips
+        print(f"    -> zbyva {len(kept)} po kontrole duplicit (stejny zaber uz v knihovne: {stats['duplicate']})")
 
         # ---- 3) batch AI tagging (only as many as needed, spread across the video)
         accepted = []
@@ -244,8 +310,12 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
                     c["info"] = info
                     accepted.append(c)
         if len(accepted) > num_clips:
-            stride = len(accepted) / num_clips
-            accepted = [accepted[int(k * stride)] for k in range(num_clips)]
+            if any(c.get("action") is not None for c in accepted):
+                accepted = accepted[:num_clips]  # already ordered by action score: keep the best
+            else:
+                stride = len(accepted) / num_clips
+                accepted = [accepted[int(k * stride)] for k in range(num_clips)]
+        accepted.sort(key=lambda c: c.get("orig_t", c["t"]))
 
         # ---- 4) crop to 9:16 into the library
         print(f"\n[strih] ukladam {len(accepted)} klipu do B-rollu...")
@@ -255,6 +325,10 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
             if crop_to_broll(c["src"], c["t"], clip_duration, BROLL_DIR / out_name):
                 saved.append(out_name)
                 index_entries[out_name] = {**c["info"], "source": source_id, "tagged_at": int(time.time())}
+                if c.get("action") is not None:
+                    index_entries[out_name]["action"] = c["action"]
+                if c.get("hashes"):
+                    action_score.add_hashes(BROLL_DIR, {out_name: c["hashes"]})
                 print(f"    ✅ {out_name}  ({c['info'].get('desc', '')})")
         if index_entries:
             update_index(index_entries, BROLL_DIR)
@@ -299,10 +373,13 @@ if __name__ == "__main__":
     p.add_argument("--keep-source", action="store_true", help="u --mode full nemazat stazene video")
     p.add_argument("--want", default="",
                    help="jen tyto kategorie, carkou: police,water,heist (ostatni se zahodi)")
+    p.add_argument("--no-action", action="store_true",
+                   help="vypnout lokalni skore akce (rovnomerne rozlozene kandidaty jako drive)")
     p.add_argument("--min-gap", type=float, default=15.0,
                    help="s --want: min. odstup klipu stejne kategorie ve zdroji (s)")
     a = p.parse_args()
     harvest_gameplay(a.url, num_clips=a.clips, clip_duration=a.duration, mode=a.mode,
                      oversample=a.oversample, until=a.until, batch=max(1, min(a.batch, 40)),
                      keep_source=a.keep_source,
-                     want=[w.strip().lower() for w in a.want.split(",") if w.strip()], min_gap=a.min_gap)
+                     want=[w.strip().lower() for w in a.want.split(",") if w.strip()], min_gap=a.min_gap,
+                     action=not a.no_action)
