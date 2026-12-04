@@ -8,12 +8,15 @@ gemini_client.py - one Gemini client for the whole bot: free key first, paid key
 Spend: every response's usage_metadata is priced (PRICES below) and written to costs.json:
   - "paid" = what the paid key really cost, "equiv" = what the same tokens would cost on the paid key
     (the honest cost of one video, even when the free key carried it).
-  - Monthly budget MONTHLY_BUDGET_CZK spread over the days of the month (pacing: by day d you may have spent
-    budget * d / days_in_month). >= 80 % of today's allowance -> one Discord warning per day;
-    >= 100 % -> the paid key is switched off: free key only, and when the free key is out too the cycle stops
-    with BudgetExhaustedError (slot skipped, like a 402).
+  - Monthly budget MONTHLY_BUDGET_CZK. Daily allowance = what is left of the month (budget - spent before today)
+    / days left incl. today x DAY_BURST, so one expensive day (dev work) slows the rest of the month instead of
+    switching the paid key off for weeks. ratio = max(today / daily allowance, month spent / budget):
+    >= 80 % -> one Discord warning per day; >= 100 % -> the paid key is switched off: free key only, and when the
+    free key is out too the cycle stops with BudgetExhaustedError.
+  - Spend outside this tracker (before 2026-12-02 17:43, the old Reddit/Minecraft bot) is entered from the real
+    Google billing: `--billing CZK` sets months[m].untracked_czk = billed - tracked paid (billing lags a few hours).
 
-CLI:  venv/bin/python3 gemini_client.py          # month / today / last runs
+CLI:  venv/bin/python3 gemini_client.py [--billing CZK]   # month / today / last runs
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ BASE_DIR = Path(__file__).resolve().parent
 COSTS_FILE = BASE_DIR / "costs.json"
 MONTHLY_BUDGET_CZK = 300.0
 WARN_AT = 0.8
+DAY_BURST = 1.5  # a day may spend 1.5x the even share of what is left
 USD_CZK = float(os.environ.get("GEMINI_USD_CZK", "23.0"))  # rough rate; override in the environment if it moves
 
 # USD per 1M tokens (input, output incl. thinking / audio out), Standard paid tier.
@@ -109,12 +113,16 @@ def budget_state(today: date | None = None) -> dict[str, Any]:
     today = today or date.today()
     d = _load()
     month = today.strftime("%Y-%m")
-    spent = float(d.get("months", {}).get(month, {}).get("paid_czk", 0.0))
+    m = d.get("months", {}).get(month, {})
+    spent = float(m.get("paid_czk", 0.0)) + float(m.get("untracked_czk", 0.0))
+    today_spent = float(d.get("days", {}).get(today.isoformat(), {}).get("paid_czk", 0.0))
     dim = calendar.monthrange(today.year, today.month)[1]
-    allowance = MONTHLY_BUDGET_CZK * today.day / dim
-    return {"month": month, "spent_czk": round(spent, 2), "allowance_czk": round(allowance, 2),
-            "ratio": spent / allowance if allowance else 1.0, "budget_czk": MONTHLY_BUDGET_CZK,
-            "today_czk": round(float(d.get("days", {}).get(today.isoformat(), {}).get("paid_czk", 0.0)), 2)}
+    left_before_today = max(0.0, MONTHLY_BUDGET_CZK - (spent - today_spent))
+    daily = min(left_before_today, left_before_today / (dim - today.day + 1) * DAY_BURST)
+    ratio = max(today_spent / daily if daily > 0 else 1.0, spent / MONTHLY_BUDGET_CZK)
+    return {"month": month, "spent_czk": round(spent, 2), "allowance_czk": round(spent - today_spent + daily, 2),
+            "daily_czk": round(daily, 2), "ratio": ratio, "budget_czk": MONTHLY_BUDGET_CZK,
+            "today_czk": round(today_spent, 2)}
 
 
 def paid_allowed() -> bool:
@@ -133,8 +141,8 @@ def _maybe_warn(state: dict[str, Any]) -> None:
     d.setdefault("warned", []).append(key)
     d["warned"] = d["warned"][-20:]
     _save(d)
-    msg = (f"💸 Gemini rozpocet: utraceno {state['spent_czk']:.1f} Kc z {state['allowance_czk']:.1f} Kc povolenych k dnesku "
-           f"({state['ratio'] * 100:.0f} %, mesicni limit {state['budget_czk']:.0f} Kc).")
+    msg = (f"💸 Gemini rozpocet: dnes {state['today_czk']:.1f} z {state['daily_czk']:.1f} Kc denniho limitu, mesic "
+           f"{state['spent_czk']:.1f} / {state['budget_czk']:.0f} Kc ({state['ratio'] * 100:.0f} %).")
     msg += (" Placeny klic VYPNUT - jede jen free klic, bez kvoty se slot vynecha." if level == "100"
             else " Blizi se limit.")
     print("   [Rozpocet] " + msg)
@@ -192,8 +200,8 @@ def start_run(label: str = "") -> None:
     _run.clear()
     _run.update({"label": label, "start": int(time.time()), "models": {}, "paid_czk": 0.0, "equiv_czk": 0.0})
     state = budget_state()
-    print(f"💰 Rozpocet Gemini: {state['spent_czk']:.1f} / {state['allowance_czk']:.1f} Kc k dnesku "
-          f"(mesic {state['budget_czk']:.0f} Kc, {state['ratio'] * 100:.0f} %)"
+    print(f"💰 Rozpocet Gemini: dnes {state['today_czk']:.1f} / {state['daily_czk']:.1f} Kc, mesic "
+          f"{state['spent_czk']:.1f} / {state['budget_czk']:.0f} Kc ({state['ratio'] * 100:.0f} %)"
           + (" - PLACENY KLIC VYPNUT" if state["ratio"] >= 1.0 else ""))
     _maybe_warn(state)
 
@@ -321,9 +329,16 @@ def make_client(paid_key: str | None = None, http_options: Any = None) -> Gemini
 
 
 if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 2 and sys.argv[1] == "--billing":
+        _d = _load()
+        _m = _d.setdefault("months", {}).setdefault(date.today().strftime("%Y-%m"), {})
+        _m["untracked_czk"] = round(max(0.0, float(sys.argv[2]) - float(_m.get("paid_czk", 0.0))), 2)
+        _save(_d)
+        print(f"Mimo tracker (podle Google billingu): {_m['untracked_czk']:.2f} Kc")
     st = budget_state()
-    print(f"Mesic {st['month']}: zaplaceno {st['spent_czk']:.2f} Kc, povoleno k dnesku {st['allowance_czk']:.2f} Kc "
-          f"({st['ratio'] * 100:.0f} %), limit {st['budget_czk']:.0f} Kc | dnes {st['today_czk']:.2f} Kc")
+    print(f"Mesic {st['month']}: utraceno {st['spent_czk']:.2f} / {st['budget_czk']:.0f} Kc | dnes {st['today_czk']:.2f}"
+          f" z {st['daily_czk']:.2f} Kc denniho limitu ({st['ratio'] * 100:.0f} %)")
     for r in _load().get("runs", [])[-10:]:
         print(f"- {datetime.fromtimestamp(r['time']).strftime('%m-%d %H:%M')} {r.get('label') or ''} "
               f"{(r.get('title') or '')[:45]}: zaplaceno {r['paid_czk']:.2f} Kc, ekvivalent {r['equiv_czk']:.2f} Kc")

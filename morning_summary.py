@@ -39,8 +39,8 @@ def build() -> str:
         import gemini_client as gc
         st = gc.budget_state()
         runs = [r for r in gc._load().get("runs", []) if r.get("time", 0) >= time.time() - 86400]
-        lines.append(f"\n**Gemini:** {st['spent_czk']:.1f} Kc utraceno v {st['month']} (povoleno k dnesku "
-                     f"{st['allowance_czk']:.1f} Kc, {st['ratio'] * 100:.0f} %, limit {st['budget_czk']:.0f} Kc)")
+        lines.append(f"\n**Gemini:** {st['spent_czk']:.1f} / {st['budget_czk']:.0f} Kc v {st['month']} "
+                     f"(denni limit {st['daily_czk']:.1f} Kc, zbyva {st['budget_czk'] - st['spent_czk']:.0f} Kc)")
         if runs:
             lines.append("Behy za 24 h: " + ", ".join(f"{r['paid_czk']:.2f} Kc (tokeny {r['equiv_czk']:.2f} Kc)"
                                                       for r in runs))
