@@ -130,8 +130,9 @@ def get_tiktok_channel_id(channel_filter: str = None) -> str:
     return tiktok_channels[0]["id"]
 
 
-def upload_temp_video(video_path: Path) -> str:
-    """Nahraje video pomocí spolehlivého multi-hosting řetězce (x0.at -> tmpfiles -> Litterbox 72h -> Uguu)."""
+def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
+    """Nahraje video pomocí spolehlivého multi-hosting řetězce (Uguu -> tmpfiles -> Litterbox 72h -> x0.at).
+    `skip` = hosty (část domény), jejichž odkaz už Buffer nedokázal přečíst."""
     video_p = Path(video_path).resolve()
     if not video_p.exists():
         raise FileNotFoundError(f"Video neexistuje: {video_p}")
@@ -141,6 +142,8 @@ def upload_temp_video(video_path: Path) -> str:
 
     # 1. Primární poskytovatel: Uguu.se (jediný spolehlivě prochází přes Buffer validaci, retence 3h nevadí při shareNow)
     try:
+        if "uguu" in skip:
+            raise RuntimeError("přeskočeno")
         print("  [1/4] Zkouším Uguu.se...")
         cmd_uguu = ["curl", "-s", "--max-time", "90", "-F", f"files[]=@{str(video_p)}", "https://uguu.se/upload.php"]
         res = subprocess.run(cmd_uguu, capture_output=True, text=True)
@@ -150,11 +153,14 @@ def upload_temp_video(video_path: Path) -> str:
                 url = data["files"][0]["url"]
                 print(f"  -> Uguu.se úspěch: {url}")
                 return url
+        print(f"  ⚠️ Uguu.se nevratil odkaz (curl {res.returncode}): {res.stdout.strip()[:160]}")
     except Exception as e:
         print(f"  ⚠️ Uguu.se selhalo: {e}")
 
     # 2. Záložní poskytovatel 1: Tmpfiles.org
     try:
+        if "tmpfiles" in skip:
+            raise RuntimeError("přeskočeno")
         print("  [2/4] Zkouším tmpfiles.org...")
         cmd_tmp = ["curl", "-s", "--max-time", "120", "-F", f"file=@{str(video_p)}", "https://tmpfiles.org/api/v1/upload"]
         res = subprocess.run(cmd_tmp, capture_output=True, text=True)
@@ -169,6 +175,8 @@ def upload_temp_video(video_path: Path) -> str:
 
     # 3. Záložní poskytovatel 2: Litterbox (max 1 GB, dočasný 72h hosting od Catboxu)
     try:
+        if "catbox" in skip:
+            raise RuntimeError("přeskočeno")
         print("  [3/4] Zkouším Litterbox (72h)...")
         cmd_lit = ["curl", "-s", "--max-time", "120", "-A", "Mozilla/5.0", "-F", "reqtype=fileupload", "-F", "time=72h", "-F", f"fileToUpload=@{str(video_p)}", "https://litterbox.catbox.moe/resources/internals/api.php"]
         res = subprocess.run(cmd_lit, capture_output=True, text=True)
@@ -181,6 +189,8 @@ def upload_temp_video(video_path: Path) -> str:
 
     # 4. Záložní poskytovatel 3: x0.at
     try:
+        if "x0.at" in skip:
+            raise RuntimeError("přeskočeno")
         print("  [4/4] Zkouším x0.at...")
         cmd_x0 = ["curl", "-s", "--max-time", "120", "-F", f"file=@{str(video_p)}", "https://x0.at"]
         res = subprocess.run(cmd_x0, capture_output=True, text=True)
@@ -198,7 +208,6 @@ def post_video_to_buffer_queue(video_path: str, caption: str, channel_filter: st
     """Zařadí video do Buffer fronty pro TikTok."""
     video_p = Path(video_path).resolve()
     channel_id = get_tiktok_channel_id(channel_filter)
-    video_url = upload_temp_video(video_p)
 
     mutation = """
     mutation CreateVideoPost($input: CreatePostInput!) {
@@ -217,25 +226,37 @@ def post_video_to_buffer_queue(video_path: str, caption: str, channel_filter: st
     }
     """
 
-    variables = {
-        "input": {
-            "text": caption,
-            "channelId": channel_id,
-            "schedulingType": "automatic",
-            "mode": "shareNow",
-            "assets": [
-                {
-                    "video": {
-                        "url": video_url,
+    rejected = []
+    while True:
+        # Všechny hosty selhaly/odmítnuté -> upload_temp_video vyhodí RuntimeError
+        video_url = upload_temp_video(video_p, skip=tuple(rejected))
+        variables = {
+            "input": {
+                "text": caption,
+                "channelId": channel_id,
+                "schedulingType": "automatic",
+                "mode": "shareNow",
+                "assets": [
+                    {
+                        "video": {
+                            "url": video_url,
+                        }
                     }
-                }
-            ],
+                ],
+            }
         }
-    }
 
-    print(f"🚀 Odesílám video do fronty Bufferu pro kanál {channel_id}...")
-    result = query_graphql(mutation, variables)
-    create_post = result.get("createPost", {})
+        print(f"🚀 Odesílám video do fronty Bufferu pro kanál {channel_id}...")
+        result = query_graphql(mutation, variables)
+        create_post = result.get("createPost", {})
+
+        # Jen u nečitelného odkazu (post nevznikl) zkusíme jiný hosting
+        host = next((h for h in ("uguu", "tmpfiles", "catbox", "x0.at") if h in video_url), None)
+        if host and host not in rejected and "could not be read" in create_post.get("message", ""):
+            print(f"  ⚠️ Buffer nepřečetl odkaz z {host}, zkouším další hosting...")
+            rejected.append(host)
+            continue
+        break
 
     if "message" in create_post:
         raise RuntimeError(f"Buffer odmítl video: {create_post['message']}")
