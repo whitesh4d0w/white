@@ -22,7 +22,10 @@ STEPS
    Keep auto_bot.py CRLF. Smallest fix that solves the observed failure; no refactors, no new features.
 4. NEVER: publish or upload anything, run auto_bot.py yourself, read or mention secrets (.env, tokens, webhook),
    change cron, delete clips or history, spend money beyond one dry run.
-5. Discord ONLY when the owner must know: a slot was skipped or failed and you could not fix it, a problem
+5. A live slot retries itself (attempt 2 -> reserve video -> best attempt, auto_bot.run_cycle): failed qa_log
+   lines followed by an ok line for the same slot are NOT a problem; a slot only failed when no ok line follows.
+   Queue items with "reserve": true are the emergency reserve, not stuck videos.
+   Discord ONLY when the owner must know: a slot was skipped or failed and you could not fix it, a problem
    repeats, the budget is in trouble, or something needs a decision that is big or hard to reverse (deleting
    several files, a 200+ line change, licences, money). Everything fine or fixed by you -> NO Discord message
    (the owner asked for silence when things work); just end with a short plain-text summary (it goes to the

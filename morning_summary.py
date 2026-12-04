@@ -22,18 +22,41 @@ def build() -> str:
     from qa_gate import read_log
     lines = [f"☀️ **Ranni souhrn GTA6 Shorts** ({datetime.now().strftime('%d.%m. %H:%M')})"]
 
-    recs = [r for r in read_log(24) if not r.get("dry_run")]
-    ok = [r for r in recs if r.get("ok")]
-    lines.append(f"\n**Posledni 24 h:** {len(ok)} nahrano, {len(recs) - len(ok)} vynechano/chyba")
-    for r in recs:
+    # One line per slot: a live slot may log failed attempts before it publishes (retry / reserve / best
+    # attempt, auto_bot.run_cycle), those are not errors when the slot got its video in the end.
+    groups: list[list[dict]] = []
+    for r in [r for r in read_log(24) if not r.get("dry_run")]:
+        g = groups[-1] if groups else None
+        if (g and r.get("slot") and g[0].get("slot") == r.get("slot") and r["time"] - g[0]["time"] < 3 * 3600
+                and not any(x.get("ok") for x in g)):
+            g.append(r)
+        else:
+            groups.append([r])
+    published = [g for g in groups if any(x.get("ok") for x in g)]
+    lines.append(f"\n**Posledni 24 h:** {len(published)} videi vyslo, {len(groups) - len(published)} slotu prazdnych")
+    src_label = {"fronta": "z fronty", "rezerva": "REZERVNI video", "nahradni pokus": "nahradni pokus (nizsi skore)"}
+    for g in groups:
+        r = next((x for x in g if x.get("ok")), g[-1])
         when = datetime.fromtimestamp(r["time"]).strftime("%H:%M")
         if r.get("ok"):
+            extra = [src_label.get(r.get("source"), "nove video")]
+            if len(g) > 1:
+                extra.append(f"po {len(g) - 1} neuspesnem pokusu")
             lines.append(f"✅ {when} slot {r.get('slot') or '-'}: {r.get('title')} | {r.get('variant', '?')} "
-                         f"{r.get('duration', '?')} s | skore {r.get('score', '?')} | {r.get('url', '')}")
+                         f"{r.get('duration', '?')} s | skore {r.get('score', '?')} | {', '.join(extra)} | {r.get('url', '')}")
         else:
-            lines.append(f"❌ {when} slot {r.get('slot') or '-'}: {('; '.join(r.get('reasons') or []))[:220]}")
-    if not recs:
+            reasons = list(dict.fromkeys(x for rec in g for x in rec.get("reasons") or []))
+            lines.append(f"❌ {when} slot {r.get('slot') or '-'} ZUSTAL PRAZDNY: {'; '.join(reasons)[:220]}")
+    if not groups:
         lines.append("⚠️ Zadny zaznam - bezi cron? (zkontroluj cron.log)")
+    try:
+        import video_queue
+        items = video_queue.list_items()
+        n_res = sum(1 for _, m in items if m.get("reserve"))
+        lines.append(f"📦 Pripraveno: {len(items) - n_res} ve fronte, {n_res} rezervni" +
+                     ("" if n_res else " (rezerva chybi - vyrobi se po dalsim nahrani)"))
+    except Exception:
+        pass
 
     try:
         import gemini_client as gc
