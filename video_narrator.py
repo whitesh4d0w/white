@@ -2319,7 +2319,7 @@ def create_narrated_video_sequence(
             segs_[i_]["visual_summary"] = best_c["desc"]
     vision_data["selected_indices"] = selected_indices
     chosen_plan = [plan[i] for i in selected_indices]
-    # Guard (Car Damage, Dec 1: 8 beats on ONE clip, 15 views): never render a Short that is mostly one clip.
+    # Guard (8 beats on ONE clip flopped): never render a Short that is mostly one clip.
     n_unique = len({p_["clip_name"] for p_ in chosen_plan})
     min_unique = max(4, (len(chosen_plan) + 1) // 2)
     if n_unique < min_unique:

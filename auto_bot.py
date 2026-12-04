@@ -1175,6 +1175,9 @@ def _release_run_lock(fh) -> None:
 OUTPUT_MAX_AGE_DAYS = 3
 
 
+_QUIET = {"on": False}  # run_cycle: failed attempts of a live slot are logged, Discord only for the final outcome
+
+
 def _report(dry_run: bool, ok: bool, slot, title, url: str = "", reasons: list = None, metrics: dict = None) -> None:
     """QA log for every cycle; Discord only for real (non dry-run) cycles. Never raises."""
     metrics = dict(metrics or {})
@@ -1192,7 +1195,7 @@ def _report(dry_run: bool, ok: bool, slot, title, url: str = "", reasons: list =
                     "reasons": reasons or [], **(metrics or {})})
     except Exception:
         pass
-    if dry_run:
+    if dry_run or _QUIET["on"]:
         return
     try:
         import notifier
@@ -1233,28 +1236,36 @@ def _purge_old_outputs(max_age_days: float = OUTPUT_MAX_AGE_DAYS) -> None:
         print(f"🧹 output/: smazano {removed} videi starsich nez {max_age_days:g} dny ({freed / 1e6:.0f} MB).")
 
 
-def _publish_from_queue(history: list, schedule, privacy: str) -> bool:
+def _publish_from_queue(history: list, schedule, privacy: str, reserve: bool = False):
     """Live slot: upload the oldest valid QA-passed video from queue/ (video_queue.py) instead of generating one.
-    Returns True when the slot was handled (uploaded or the upload failed), False = nothing usable queued."""
+    reserve=True: the reserve video (only when the slot produced nothing else).
+    Returns "published" / "upload_failed", or False = nothing usable queued."""
     try:
         import video_queue
-        item = video_queue.pop_ready(history)
+        item = video_queue.pop_ready(history, reserve=reserve)
     except Exception as e:
         print(f"⚠️ Fronta videi nedostupna: {type(e).__name__}: {str(e)[:160]}")
         return False
     if not item:
         return False
     q_path, meta = item
+    label = "rezerva" if reserve else "fronta"
+    print(f"📦 {label.capitalize()}: publikuji hotove video '{meta['title']}' (QA skore "
+          f"{(meta.get('qa') or {}).get('score')}, {meta.get('duration')} s) misto generovani noveho.")
+    return _publish_prepared(q_path, meta, history, schedule, privacy, source=label)
+
+
+def _publish_prepared(q_path: str, meta: dict, history: list, schedule, privacy: str, source: str) -> str:
+    """Upload a finished video with its metadata (queue sidecar format) and record it. -> "published" / "upload_failed"."""
+    import video_queue
     q_title = meta["title"]
     qa = dict(meta.get("qa") or {})
-    print(f"📦 Fronta: publikuji hotove video '{q_title}' (QA skore {qa.get('score')}, {meta.get('duration')} s) "
-          "misto generovani noveho.")
     vid_url = upload_short(q_path, title=q_title, description=meta.get("description", ""), privacy=privacy,
                            schedule=schedule, delete_after=False, category=meta.get("category", "city"))
     if not vid_url:
-        _report(dry_run=False, ok=False, slot=schedule, title=q_title, reasons=["YouTube upload z fronty nevratil URL"],
-                metrics=qa)
-        return True
+        _report(dry_run=False, ok=False, slot=schedule, title=q_title,
+                reasons=[f"YouTube upload ({source}) nevratil URL"], metrics=qa)
+        return "upload_failed"
     save_to_history(
         q_title, meta.get("script", ""), category=meta.get("category"), used_clips=meta.get("used_clips"),
         mode=meta.get("mode"), video_id=str(vid_url).rstrip("/").rsplit("/", 1)[-1],
@@ -1262,7 +1273,7 @@ def _publish_from_queue(history: list, schedule, privacy: str) -> bool:
         hook_text=meta.get("hook_text"), hook_line=meta.get("hook_line"), duration=meta.get("duration"),
         length_variant=meta.get("length_variant"), cta_line=meta.get("cta_line"), from_queue=True,
     )
-    _report(dry_run=False, ok=True, slot=schedule, title=q_title, url=vid_url, metrics=dict(qa, source="fronta"))
+    _report(dry_run=False, ok=True, slot=schedule, title=q_title, url=vid_url, metrics=dict(qa, source=source))
     if os.getenv("BUFFER_API_KEY"):
         try:
             from tiktok_buffer import post_video_to_buffer_queue
@@ -1270,7 +1281,7 @@ def _publish_from_queue(history: list, schedule, privacy: str) -> bool:
         except Exception as e:
             print(f"⚠️ Varování: Upload na TikTok přes Buffer selhal: {e}")
     video_queue.remove(q_path)
-    return True
+    return "published"
 
 
 def run_cycle(
@@ -1286,15 +1297,95 @@ def run_cycle(
         print("⚠️ Jiná instance auto_bot.py právě běží (lockfile aktivní). Ukončuji tento souběžný běh.")
         return
 
+    live = not (dry_run or no_upload)
+    if not live:
+        try:
+            _run_cycle_locked(schedule=schedule, privacy=privacy, dry_run=dry_run, mode=mode, no_upload=no_upload,
+                              length=length)
+        except Exception as e:
+            _report(dry_run=True, ok=False, slot=schedule, title=None,
+                    reasons=[f"pad cyklu: {type(e).__name__}: {str(e)[:300]}"])
+            raise
+        finally:
+            _release_run_lock(lock_fh)
+        return
+
+    # Live slot: two Shorts every day, an empty slot is the worst outcome (owner, 2026-12-04).
+    # 1st attempt -> on failure a 2nd attempt (not after a Gemini 402 / upload error) -> the reserve video ->
+    # the best attempt that only missed the script score. Discord only if the slot really stays empty.
     try:
-        _run_cycle_locked(schedule=schedule, privacy=privacy, dry_run=dry_run, mode=mode, no_upload=no_upload,
-                          length=length)
-    except Exception as e:
-        _report(dry_run=bool(dry_run or no_upload), ok=False, slot=schedule, title=None,
-                reasons=[f"pad cyklu: {type(e).__name__}: {str(e)[:300]}"])
-        raise
+        _QUIET["on"] = True
+        results = [_attempt_cycle(schedule, privacy, mode, length)]
+        if results[0]["status"] in ("failed", "crash"):
+            print("\n🔁 Prvni pokus neprosel - zkousim vyrobit video znovu (slot nesmi zustat prazdny).")
+            results.append(_attempt_cycle(schedule, privacy, mode, "auto" if length == "moments" else length))
+        status = results[-1]["status"]
+        if status not in ("published", "upload_failed"):
+            history = load_history()
+            status = _publish_from_queue(history, schedule, privacy, reserve=True) or status
+            if status not in ("published", "upload_failed"):
+                cands = [r for r in results if r.get("candidate") and not r["meta"]["qa"].get("hard_fail")]
+                if cands:
+                    best = max(cands, key=lambda r: r["meta"]["qa"].get("score") or 0)
+                    print(f"⚠️ Posledni moznost: publikuji nejlepsi pokus '{best['meta']['title']}' "
+                          f"(QA skore {best['meta']['qa'].get('score')}), aby slot nezustal prazdny.")
+                    status = _publish_prepared(best["candidate"], best["meta"], history, schedule, privacy,
+                                               source="nahradni pokus")
+        _QUIET["on"] = False
+        if status == "published":
+            _ensure_reserve(mode)
+        else:
+            reasons = []
+            for r in results:
+                reasons.extend(r.get("reasons") or [])
+            if status != "upload_failed":  # an upload error was already reported by _publish_prepared
+                _notify_empty_slot(schedule, reasons)
     finally:
+        _QUIET["on"] = False
         _release_run_lock(lock_fh)
+
+
+def _attempt_cycle(schedule, privacy: str, mode: str, length: str) -> dict:
+    """One generate -> QA -> upload attempt of a live slot; never raises (a crash becomes status "crash")."""
+    try:
+        return _run_cycle_locked(schedule=schedule, privacy=privacy, mode=mode, length=length) or {"status": "failed"}
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        reason = f"pad cyklu: {type(e).__name__}: {str(e)[:300]}"
+        _report(dry_run=False, ok=False, slot=schedule, title=None, reasons=[reason])
+        return {"status": "crash", "reasons": [reason]}
+
+
+def _notify_empty_slot(schedule, reasons: list) -> None:
+    try:
+        import notifier
+        uniq = list(dict.fromkeys(str(r) for r in reasons)) or ["neznamy duvod"]
+        notifier.notify_failure(("SLOT ZUSTAL PRAZDNY (2 pokusy, zadna rezerva): " + "; ".join(uniq))[:900],
+                                f"slot {schedule or '-'}")
+    except Exception as e:
+        print(f"⚠️ Notifikace selhala: {type(e).__name__}")
+
+
+def _ensure_reserve(mode: str = "auto") -> None:
+    """After a live upload: make one reserve video (classic SHORT, ~1-4 Kc) when none is waiting, so a failed
+    slot later still gets a Short. Skipped when the paced budget is above 90 %."""
+    try:
+        import video_queue
+        if video_queue.has_reserve():
+            return
+        import gemini_client
+        if gemini_client.budget_state()["ratio"] > 0.9:
+            print("📦 Rezerva: rozpocet nad 90 % - rezervni video ted nedelam.")
+            return
+    except Exception as e:
+        print(f"⚠️ Rezerva: kontrola selhala ({e})")
+        return
+    print("\n📦 Rezerva: vyrabim jedno zalozni video pro pripad, ze by nejaky slot selhal.")
+    try:
+        _run_cycle_locked(schedule=None, mode=mode, length="short", reserve=True)
+    except (Exception, SystemExit) as e:
+        print(f"⚠️ Rezerva se nevyrobila: {type(e).__name__}: {str(e)[:200]}")
 
 
 def _run_cycle_locked(
@@ -1304,7 +1395,10 @@ def _run_cycle_locked(
     mode: str = "auto",
     no_upload: bool = False,
     length: str = "auto",
+    reserve: bool = False,
 ):
+    """One cycle. Returns {"status": published|failed|billing|upload_failed|dry, ...}; a QA failure of a live
+    slot also returns the rendered video ("candidate") with its metadata for run_cycle's last resort."""
     print("\n" + "=" * 60)
     print("  ZAHÁJENÍ AUTOMATICKÉHO CYKLU GTA 6 SHORTS (VIDEO-FIRST)")
     print("=" * 60)
@@ -1313,21 +1407,23 @@ def _run_cycle_locked(
     _purge_old_outputs()
     try:
         import gemini_client
-        gemini_client.start_run(label=f"slot {schedule or '-'}" + (" dry-run" if (dry_run or no_upload) else ""))
+        gemini_client.start_run(label=f"slot {schedule or '-'}" + (" rezerva" if reserve else " dry-run" if (dry_run or no_upload) else ""))
     except Exception as e:
         print(f"⚠️ Sledovani utraty nedostupne: {e}")
 
     key = os.environ.get("GEMINI_API_KEY")
     ts = int(time.time())
-    skip_upload = bool(dry_run or no_upload)
+    skip_upload = bool(dry_run or no_upload or reserve)
     history = load_history()
 
     # Live slot: a finished, QA-passed video waiting in queue/ goes out first (no Gemini cost).
-    if not skip_upload and _publish_from_queue(history, schedule, privacy):
-        print("\n" + "=" * 60)
-        print("  CYKLUS DOKONCEN (video z fronty).")
-        print("=" * 60 + "\n")
-        return
+    if not skip_upload:
+        q_status = _publish_from_queue(history, schedule, privacy)
+        if q_status:
+            print("\n" + "=" * 60)
+            print("  CYKLUS DOKONCEN (video z fronty).")
+            print("=" * 60 + "\n")
+            return {"status": q_status}
 
     print(f"Režim generování: {mode.upper()}")
 
@@ -1380,7 +1476,7 @@ def _run_cycle_locked(
     print(f"⏱️ Délková varianta: {length_variant.upper()} (váhy: {(learning or {}).get('length_weights', {})})")
     # MOMENTS format (game dialogue as the payoff, moments_video.py): every other video while it is tested.
     use_moments = False
-    if mode == "auto" and length in ("auto", "moments"):
+    if mode == "auto" and length in ("auto", "moments") and not reserve:
         try:
             import moments_video
             use_moments = (moments_video.available(history) if length == "moments"
@@ -1420,7 +1516,7 @@ def _run_cycle_locked(
             try:
                 narrated = create_narrated_video_sequence(**narrate_kwargs)
             except LowClipVarietyError as var_err:
-                # One clip repeated over most beats flops (Car Damage, 15 views). One retry as a NEWS multicut.
+                # One clip repeated over most beats flops (one-clip Shorts flopped). One retry as a NEWS multicut.
                 print(f"⚠️ Malo ruznych klipu ({var_err}) - zkousim znovu v rezimu NEWS.")
                 narrate_kwargs["mode"] = "news"
                 narrated = create_narrated_video_sequence(**narrate_kwargs)
@@ -1484,7 +1580,7 @@ def _run_cycle_locked(
         print("   Dobij kredit v AI Studiu; další cron běh to zkusí znovu.")
         _report(dry_run=skip_upload, ok=False, slot=schedule, title=None,
                 reasons=["Gemini kredit vycerpan (402) - dobij kredit v AI Studiu"])
-        return
+        return {"status": "billing", "reasons": ["Gemini kredit vycerpan (402) - dobij kredit v AI Studiu"]}
     except VideoNarratorError as vn_err:
         # The legacy pipeline (old prompts, generic clips) is never good enough to go public:
         # it only renders into output/ for a manual look, upload is forced off.
@@ -1500,15 +1596,28 @@ def _run_cycle_locked(
     if not success:
         print("Chyba při renderování videa!")
         _report(dry_run=skip_upload, ok=False, slot=schedule, title=title, reasons=["render videa selhal (ffmpeg)"])
-        sys.exit(1)
+        if skip_upload:
+            sys.exit(1)
+        return {"status": "failed", "reasons": ["render videa selhal (ffmpeg)"]}
 
     print(f"\nUSPECH! Video vyrenderováno: {os.path.basename(out_path)}")
 
-    # 3b. Quality gate: anything below the bar skips the slot (nothing goes public).
+    def _video_meta(qa: dict) -> dict:
+        return {"title": title, "description": description, "category": category, "mode": chosen_mode,
+                "script": script, "used_clips": used_clips, "topic": (topic or {}).get("topic"),
+                "angle": (topic or {}).get("angle"), "topic_source": (topic or {}).get("source"),
+                "hook_text": hook_text, "hook_line": hook_line,
+                "duration": round(float((narrated or {}).get("total_duration") or total_dur or 0.0), 1),
+                "length_variant": (narrated or {}).get("length_variant", length_variant), "cta_line": cta_line,
+                "qa": qa}
+
+    # 3b. Quality gate: a failed live slot is retried by run_cycle (then reserve / best attempt).
     qa_metrics: dict = {}
+    fail_result = None
     if narrated is None:
         _report(dry_run=skip_upload, ok=False, slot=schedule, title=title,
                 reasons=["Video-First pipeline selhal, legacy video jen v output/ (nepublikuje se)"])
+        fail_result = {"status": "failed", "reasons": ["Video-First pipeline selhal"]}
     else:
         from qa_gate import check as _qa_check
         qa_ok, qa_reasons, qa_metrics = _qa_check(narrated, out_path, BROLL_DIR)
@@ -1516,13 +1625,17 @@ def _run_cycle_locked(
               f"{qa_metrics.get('duration')} s ({qa_metrics.get('variant')}) | CTA {qa_metrics.get('cta')}")
         for r_ in qa_reasons:
             print(f"   [QA] {r_}")
+        length_variant = narrated.get("length_variant", length_variant)  # QA relabels a length miss
         if not qa_ok:
             if not skip_upload:
-                print(f"⛔ Quality gate neprosel - slot {schedule or ''} vynechavam, video zustava v output/.")
+                print(f"⛔ Quality gate neprosel - video zustava v output/.")
+                fail_result = {"status": "failed", "reasons": qa_reasons, "candidate": out_path,
+                               "meta": _video_meta(dict(qa_metrics, reasons=qa_reasons[:3]))}
             _report(dry_run=skip_upload, ok=False, slot=schedule, title=title, reasons=qa_reasons, metrics=qa_metrics)
             skip_upload = True
             narrated = None  # already reported
 
+    result = fail_result or {"status": "dry"}
     # 4. Upload & Uložení do historie
     if not skip_upload:
         print("\n[4/5] Nahrávám na YouTube (100% bezpečné pro monetizaci)...")
@@ -1537,7 +1650,9 @@ def _run_cycle_locked(
             )
             print(f"-> Téma '{title}' úspěšně uloženo do historie kanálu.")
             _report(dry_run=False, ok=True, slot=schedule, title=title, url=vid_url, metrics=qa_metrics)
+            result = {"status": "published"}
         else:
+            result = {"status": "upload_failed", "reasons": ["YouTube upload nevratil URL"]}
             _report(dry_run=False, ok=False, slot=schedule, title=title, reasons=["YouTube upload nevratil URL"],
                     metrics=qa_metrics)
 
@@ -1561,26 +1676,24 @@ def _run_cycle_locked(
                 pass
         else:
             print(f"⚠️ Video {os.path.basename(out_path)} ponecháno na disku, protože YouTube upload nevrátil URL.")
-    elif dry_run or no_upload:
+    elif dry_run or no_upload or reserve:
         print("[DRY RUN / NO UPLOAD] Nahrávání přeskočeno, video zachováno.")
         if narrated is not None:  # dry run that passed QA: log it (no Discord message)
             _report(dry_run=True, ok=True, slot=schedule, title=title, metrics=qa_metrics)
             try:  # metadata for the queue; publishing it needs an explicit `video_queue.py add`
                 import video_queue
-                video_queue.write_sidecar(out_path, {
-                    "title": title, "description": description, "category": category, "mode": chosen_mode,
-                    "script": script, "used_clips": used_clips, "topic": (topic or {}).get("topic"),
-                    "angle": (topic or {}).get("angle"), "topic_source": (topic or {}).get("source"),
-                    "hook_text": hook_text, "hook_line": hook_line,
-                    "duration": round(float(narrated.get("total_duration") or total_dur or 0.0), 1),
-                    "length_variant": length_variant, "cta_line": cta_line, "qa": qa_metrics})
-                print(f"📦 Proslo QA - do fronty: venv/bin/python3 video_queue.py add output/{os.path.basename(out_path)}")
-            except Exception as e:
-                print(f"⚠️ Metadata pro frontu se neulozila: {e}")
+                video_queue.write_sidecar(out_path, _video_meta(qa_metrics))
+                if reserve:
+                    print(f"📦 Rezerva ulozena: {video_queue.add(out_path, reserve=True)}")
+                else:
+                    print(f"📦 Proslo QA - do fronty: venv/bin/python3 video_queue.py add output/{os.path.basename(out_path)}")
+            except (Exception, SystemExit) as e:
+                print(f"⚠️ Metadata pro frontu / rezerva se neulozila: {e}")
 
     print("\n" + "=" * 60)
     print("  CYKLUS DOKONCEN! VIDEO VYTVORENO BEZ COPYRIGHT CLAIMS.")
     print("=" * 60 + "\n")
+    return result
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()

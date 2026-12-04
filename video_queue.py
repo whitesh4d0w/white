@@ -7,6 +7,10 @@ Queue of finished, QA-passed Shorts waiting for a live slot.
 - A live cron cycle (not --dry-run) first asks `pop_ready(history)`: the oldest valid queued video is uploaded
   instead of generating a new one (no Gemini cost). Invalid items stay (or expire after QUEUE_MAX_AGE_DAYS).
 
+- Reserve (`"reserve": true`, made by auto_bot after a live upload when none is waiting): never goes out in the
+  normal queue order, only when a live slot could not produce a video (QA failed twice, Gemini 402, crash),
+  so the channel gets its two Shorts a day (owner, 2026-12-04).
+
 CLI:  list | add PATH.mp4 | remove PATH.mp4
 """
 from __future__ import annotations
@@ -74,7 +78,7 @@ def list_items() -> list[tuple[str, dict[str, Any]]]:
     return sorted(items, key=lambda it: it[1].get("queued", 0))
 
 
-def add(mp4: str) -> str:
+def add(mp4: str, reserve: bool = False) -> str:
     mp4 = os.path.abspath(mp4)
     meta = _load_meta(mp4)
     if not meta:
@@ -88,6 +92,8 @@ def add(mp4: str) -> str:
     os.makedirs(QUEUE_DIR, exist_ok=True)
     dest = os.path.join(QUEUE_DIR, os.path.basename(mp4))
     meta["queued"] = int(time.time())
+    if reserve:
+        meta["reserve"] = True
     shutil.move(mp4, dest)
     write_sidecar(dest, meta)
     try:
@@ -105,9 +111,17 @@ def remove(mp4: str) -> None:
             pass
 
 
-def pop_ready(history: list[dict] | None) -> tuple[str, dict[str, Any]] | None:
+def has_reserve(max_age_days: float = QUEUE_MAX_AGE_DAYS - 1) -> bool:
+    """A reserve video exists that will still be valid for at least a day."""
+    now = time.time()
+    return any(m.get("reserve") and now - float(m.get("created", 0)) < max_age_days * 86400
+               for _, m in list_items())
+
+
+def pop_ready(history: list[dict] | None, reserve: bool = False) -> tuple[str, dict[str, Any]] | None:
     """Oldest queued video that may go out now; expired items are deleted. Does not remove the returned item
-    (call remove() after a successful upload)."""
+    (call remove() after a successful upload). reserve=False skips reserve videos; reserve=True returns only
+    a reserve video and blocks it only when the very same title already went out (a slot must not stay empty)."""
     from video_narrator import recent_title_patterns, title_pattern
     try:
         from trend_engine import _similar
@@ -125,6 +139,19 @@ def pop_ready(history: list[dict] | None) -> tuple[str, dict[str, Any]] | None:
         if not title:
             print(f"📦 Fronta: {os.path.basename(path)} nema metadata - preskakuji.")
             continue
+        if bool(meta.get("reserve")) != reserve:
+            continue
+        if reserve:
+            if any(_similar(title, h.get("title") or "") for h in (history or []) if isinstance(h, dict)):
+                print(f"📦 Rezerva: '{title}' uz vysla - mazu.")
+                remove(path)
+                continue
+            ok, why = probe_ok(path, meta.get("duration"))
+            if not ok:
+                print(f"📦 Rezerva: '{title}' - {why}, mazu.")
+                remove(path)
+                continue
+            return path, meta
         pat = title_pattern(title)
         if pat and pat in blocked:
             print(f"📦 Fronta: '{title}' - vzor titulku '{pat}' byl pouzit nedavno, zatim ceka.")
@@ -155,7 +182,7 @@ def _main(argv: list[str]) -> int:
             print("Fronta je prazdna.")
         for path, meta in items:
             print(f"- {meta.get('title', '?')} | skore {(meta.get('qa') or {}).get('score')} | "
-                  f"{meta.get('duration')} s | {os.path.basename(path)}")
+                  f"{meta.get('duration')} s | {os.path.basename(path)}" + (" | REZERVA" if meta.get("reserve") else ""))
     else:
         print(__doc__)
         return 1

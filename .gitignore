@@ -60,3 +60,6 @@ queue/
 
 # Instrukce pro Claude Code - jen lokalne, ne ve verejnem repu
 CLAUDE.md
+
+# Historie kanalu (tituly, video ID) - jen lokalne
+history.json

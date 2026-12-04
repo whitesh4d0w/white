@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-qa_gate.py - last check before a Short is uploaded. Any failed check -> the slot is skipped (nothing public).
+qa_gate.py - last check before a Short is uploaded. A failed check -> auto_bot retries the slot, then falls back
+to the reserve video or (script score only) the best attempt; technically broken renders never go public.
 
 Checks:
   1. script score from the cheap reviewer (video_narrator.review_script) >= 7 and all hard rules passed
   2. CTA outro present at the end and really inside the rendered file
-  3. length inside the bounds of the length variant
+  3. length inside 15-62 s (outside the variant's range only relabels the variant)
   4. no clip with burned-in dialogue subtitles that are not cropped away (sub_crop), no untagged / skip clip
   5. the render itself: video + audio stream, duration matches the timeline
 
@@ -23,6 +24,7 @@ BASE_DIR = Path(__file__).resolve().parent
 QA_LOG = BASE_DIR / "qa_log.jsonl"
 MIN_SCRIPT_SCORE = 7
 LENGTH_BOUNDS = {"short": (20.0, 42.0), "long": (36.0, 62.0), "moments": (25.0, 62.0)}  # seconds, incl. the CTA outro
+SHORTS_BOUNDS = (15.0, 62.0)  # outside this the video is broken; a variant miss only relabels the variant
 
 
 def _probe(path: str) -> dict[str, Any]:
@@ -55,15 +57,23 @@ def check(narrated: dict[str, Any], out_path: str, broll_dir: str) -> tuple[bool
 
     # 2. CTA
     last = segments[-1] if segments else {}
+    cta_problems: list[str] = []
     if not last.get("is_cta"):
-        reasons.append("chybi CTA outro na konci")
+        cta_problems.append("chybi CTA outro na konci")
     elif float(last.get("duration") or 0) < 1.0:
-        reasons.append(f"CTA prilis kratke ({float(last.get('duration') or 0):.1f} s)")
+        cta_problems.append(f"CTA prilis kratke ({float(last.get('duration') or 0):.1f} s)")
 
-    # 3. length
+    # 3. length: missing the variant's range is not worth a skipped slot (owner, 2026-12-04: two Shorts every
+    # day) - the variant is relabelled to what was really rendered; only a broken length fails.
+    hard: list[str] = []
     lo, hi = LENGTH_BOUNDS.get(variant, LENGTH_BOUNDS["short"])
-    if not lo <= total <= hi:
-        reasons.append(f"delka {total:.1f} s mimo rozsah {variant} {lo:.0f}-{hi:.0f} s")
+    if not SHORTS_BOUNDS[0] <= total <= SHORTS_BOUNDS[1]:
+        hard.append(f"delka {total:.1f} s mimo rozsah Shorts {SHORTS_BOUNDS[0]:.0f}-{SHORTS_BOUNDS[1]:.0f} s")
+    elif not lo <= total <= hi and variant in ("short", "long"):
+        new_variant = "short" if total < LENGTH_BOUNDS["long"][0] else "long"
+        print(f"[QA] delka {total:.1f} s mimo {variant} {lo:.0f}-{hi:.0f} s -> varianta {new_variant}")
+        variant = new_variant
+        narrated["length_variant"] = new_variant
 
     # 4. dialogue subtitles / unknown clips
     try:
@@ -81,19 +91,23 @@ def check(narrated: dict[str, Any], out_path: str, broll_dir: str) -> tuple[bool
         elif info.get("category") == "skip" or (info.get("has_subtitles") and not info.get("sub_crop")):
             bad_subs.append(name)  # (subtitles with a measured sub_crop are cropped away by the renderer)
     if bad_subs:
-        reasons.append("klipy s titulky dialogu / skip: " + ", ".join(bad_subs[:4]))
+        hard.append("klipy s titulky dialogu / skip: " + ", ".join(bad_subs[:4]))
     if untagged:
-        reasons.append("klipy bez kontroly titulku (neotagovane): " + ", ".join(untagged[:4]))
+        hard.append("klipy bez kontroly titulku (neotagovane): " + ", ".join(untagged[:4]))
 
     # 5. render
     pr = _probe(out_path)
     if "video" not in pr["streams"] or "audio" not in pr["streams"]:
-        reasons.append(f"render nema video+audio stopu ({pr['streams']})")
+        hard.append(f"render nema video+audio stopu ({pr['streams']})")
     if total > 0 and abs(pr["duration"] - total) > 1.5:
-        reasons.append(f"render {pr['duration']:.1f} s nesedi s casovou osou {total:.1f} s (CTA mohlo byt useknute)")
+        hard.append(f"render {pr['duration']:.1f} s nesedi s casovou osou {total:.1f} s (CTA mohlo byt useknute)")
 
+    hard = cta_problems + hard
+    reasons = hard + reasons
+    # hard_fail = technically broken (never public); otherwise only the script score/review failed, which a
+    # live slot may still publish as the last resort (auto_bot.run_cycle) rather than skip the slot.
     metrics = {"score": score, "duration": round(total, 1), "render_duration": round(pr["duration"], 1),
-               "variant": variant, "cta": bool(last.get("is_cta"))}
+               "variant": variant, "cta": bool(last.get("is_cta")), "hard_fail": bool(hard)}
     return (not reasons), reasons, metrics
 
 
