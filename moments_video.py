@@ -363,7 +363,11 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
             best, best_rev = data, rev
         if rev["ok"]:
             break
-        feedback = "\n".join(f"- {p}" for p in rev["problems"]) or "- make it punchier"
+        # The writer is stateless: without the rejected draft, "fix Moment 1's line" has nothing to refer to.
+        draft = "\n".join(f"Moment/Line {n + 1} (id {k}): \"{ln}\"" for n, (k, ln) in
+                          enumerate(zip(data["order"], data["lines"])))
+        problems = "\n".join(f"- {p}" for p in rev["problems"]) or "- make it punchier"
+        feedback = f"Rejected draft (title: \"{data.get('title', '')}\"):\n{draft}\nProblems:\n{problems}"
         print(f"   [Momenty] pokus {attempt + 1} neprosel - opravuji.", flush=True)
     data, rev = best, best_rev
     picked = [cands[k] for k in data["order"]]

@@ -184,6 +184,7 @@ def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
         if res.returncode == 0 and url.startswith("http"):
             print(f"  -> Litterbox úspěch: {url}")
             return url
+        print(f"  ⚠️ Litterbox nevratil odkaz (curl {res.returncode}): {url[:160]}")
     except Exception as e:
         print(f"  ⚠️ Litterbox selhalo: {e}")
 
@@ -198,6 +199,7 @@ def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
         if res.returncode == 0 and url.startswith("http"):
             print(f"  -> x0.at úspěch: {url}")
             return url
+        print(f"  ⚠️ x0.at nevratil odkaz (curl {res.returncode}): {url[:160]}")
     except Exception as e:
         print(f"  ⚠️ x0.at selhalo: {e}")
 
