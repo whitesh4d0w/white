@@ -11,8 +11,8 @@ Spend: every response's usage_metadata is priced (PRICES below) and written to c
   - Monthly budget MONTHLY_BUDGET_CZK. Daily allowance = what is left of the month (budget - spent before today)
     / days left incl. today x DAY_BURST, so one expensive day (dev work) slows the rest of the month instead of
     switching the paid key off for weeks. ratio = max(today / daily allowance, month spent / budget):
-    >= 80 % -> one Discord warning per day; >= 100 % -> the paid key is switched off: free key only, and when the
-    free key is out too the cycle stops with BudgetExhaustedError.
+    >= 100 % -> the paid key is switched off: free key only, and when the free key is out too the cycle stops
+    with BudgetExhaustedError (auto_bot then publishes the reserve). Discord warns only at 80 / 100 % of the month.
   - Spend outside this tracker (before 2026-12-02 17:43, the old Reddit/Minecraft bot) is entered from the real
     Google billing: `--billing CZK` sets months[m].untracked_czk = billed - tracked paid (billing lags a few hours).
 
@@ -130,9 +130,13 @@ def paid_allowed() -> bool:
 
 
 def _maybe_warn(state: dict[str, Any]) -> None:
-    """One Discord message per day and level (80 % / 100 %)."""
-    level = "100" if state["ratio"] >= 1.0 else ("80" if state["ratio"] >= WARN_AT else None)
+    """One Discord message per day and level, only for the MONTH budget (80 % / 100 % of 300 Kc). Hitting the
+    daily limit is normal pacing (the slot then runs on the free key or the reserve video): console only."""
+    month_ratio = state["spent_czk"] / state["budget_czk"] if state["budget_czk"] else 1.0
+    level = "100" if month_ratio >= 1.0 else ("80" if month_ratio >= WARN_AT else None)
     if not level:
+        if state["ratio"] >= 1.0:
+            print(f"   [Rozpocet] denni limit {state['daily_czk']:.1f} Kc vycerpan - placeny klic do pulnoci vypnut.")
         return
     d = _load()
     key = f"{date.today().isoformat()}:{level}"

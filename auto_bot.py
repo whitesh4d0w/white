@@ -1316,6 +1316,17 @@ def run_cycle(
     try:
         _QUIET["on"] = True
         results = [_attempt_cycle(schedule, privacy, mode, length)]
+        first = results[0]
+        # Score 6 without a technical fault: publish it instead of paying ~3 Kc for attempt 2 (Dec 2026 budget;
+        # score-6 videos got the same ~1.2k views as score 7-8).
+        near_miss = (first["status"] == "failed" and first.get("candidate")
+                     and not first["meta"]["qa"].get("hard_fail") and (first["meta"]["qa"].get("score") or 0) >= 6)
+        if near_miss:
+            print(f"ℹ️ Skore {first['meta']['qa'].get('score')}/10 bez technicke chyby - publikuji ho, druhy pokus "
+                  "by stal dalsi kredit.")
+            status = _publish_prepared(first["candidate"], first["meta"], load_history(), schedule, privacy,
+                                       source="nahradni pokus")
+            results[0] = dict(first, status=status)
         if results[0]["status"] in ("failed", "crash"):
             print("\n🔁 Prvni pokus neprosel - zkousim vyrobit video znovu (slot nesmi zustat prazdny).")
             results.append(_attempt_cycle(schedule, privacy, mode, "auto" if length == "moments" else length))
@@ -1576,11 +1587,14 @@ def _run_cycle_locked(
         )
     except BillingExhaustedError as bill_err:
         # 402 = prepaid Gemini credits are gone. No retries, no fallback video: this slot is skipped.
-        print(f"⛔ Gemini kredit vyčerpán (402) - slot {schedule or ''} vynechávám, nic se nepublikuje. ({str(bill_err)[:160]})")
-        print("   Dobij kredit v AI Studiu; další cron běh to zkusí znovu.")
-        _report(dry_run=skip_upload, ok=False, slot=schedule, title=None,
-                reasons=["Gemini kredit vycerpan (402) - dobij kredit v AI Studiu"])
-        return {"status": "billing", "reasons": ["Gemini kredit vycerpan (402) - dobij kredit v AI Studiu"]}
+        # Our own budget guard (daily limit hit, paid key off, free key out) is not a real 402: no top-up needed.
+        if "rozpocet vycerpan" in str(bill_err).lower():
+            why = "denni limit rozpoctu Gemini vycerpan (placeny klic do pulnoci vypnut, free klic bez kvoty)"
+        else:
+            why = "Gemini kredit vycerpan (402) - dobij kredit v AI Studiu"
+        print(f"⛔ {why} - nove video ted nevyrobim. ({str(bill_err)[:160]})")
+        _report(dry_run=skip_upload, ok=False, slot=schedule, title=None, reasons=[why])
+        return {"status": "billing", "reasons": [why]}
     except VideoNarratorError as vn_err:
         # The legacy pipeline (old prompts, generic clips) is never good enough to go public:
         # it only renders into output/ for a manual look, upload is forced off.
