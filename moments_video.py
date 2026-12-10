@@ -1,7 +1,7 @@
 """
 moments_video.py - the MOMENTS format (test started 2026-12-03, rollback point: git tag pre-moments).
 
-Instead of narrating facts over silent B-roll, the narrator sets up 3 real game moments in one sentence each
+Instead of narrating facts over silent B-roll, the narrator sets up 2 real game moments in one sentence each
 and the GAME'S OWN DIALOGUE is the payoff (format of "GTA VI Thought of EVERYTHING", 1.47M views):
 
     narrator: "GTA 6 characters have zero filter. Like when Lucia's boyfriend wants to drive..."
@@ -29,12 +29,12 @@ import video_narrator as vn
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MOMENTS_DIR = os.path.join(BASE_DIR, "downloads", "moments")
 INDEX_PATH = os.path.join(MOMENTS_DIR, "moments_index.json")
-MOMENTS_PER_VIDEO = 3
+MOMENTS_PER_VIDEO = 2         # 3 moments = 48-52 s and only ~51-57 % viewed (Dec 3-7); 2 -> ~30 s
 MIN_FREE_MOMENTS = MOMENTS_PER_VIDEO
 CANDIDATES = 8
 GAP_AFTER_NARRATION = 0.35   # breath between the narrator's setup and the game line
 GAME_DUCK = 0.12             # game audio volume under the narrator
-MAX_TOTAL = 57.0             # seconds incl. CTA (QA bound for "moments" is 62)
+MAX_TOTAL = 40.0             # seconds incl. CTA (QA bound for "moments" is 62)
 
 _PROFANITY = re.compile(r"\b(fuck\w*|shit\w*|bitch\w*|cunt\w*|motherfuck\w*|asshole\w*|dick\w*)\b", re.I)
 
@@ -45,7 +45,7 @@ The viewer hears the game line right after your sentence, so your sentence must 
 MOMENTS you can use (id | what is on screen | the game dialogue that plays after your sentence):
 {moments}
 
-Pick exactly {n} moments. Order them good -> better -> best: the funniest / most savage line LAST.
+Pick exactly {n} moments. Strong first, the funniest / most savage line LAST.
 
 Write:
 - "lines": one narrator line per picked moment, in your order.
@@ -57,8 +57,10 @@ Write:
   * NEVER say or paraphrase the punchline or the answer - the game says it. Stop right before it
     ("...and her answer is brutal." / "...listen to what he says.").
   * Only describe what is in "what is on screen" / the dialogue. Do not invent names, missions or places.
-- "title": max 55 characters, about the whole video, curiosity without lying (no "leak", no ALL CAPS words
-  except GTA). It must not reveal a punchline.
+- "title": max 55 characters, curiosity without lying (no "leak", no ALL CAPS words except GTA). It must not
+  reveal a punchline. Name the CONCRETE situation of the best moment (who + where/what), e.g. "This GTA 6 Cop Did
+  Not Expect That Answer" - NOT a generic "GTA 6 characters have no filter" line.
+  These titles were already used, do NOT reuse or paraphrase them: {recent_titles}
 - "hook_text": 2-4 words on screen during the first second (e.g. "ZERO FILTER").
 - "description": 1-2 sentences + one question for the comments. No hashtags.
 Return JSON: {{"order": [ids], "lines": ["..."], "title": "...", "hook_text": "...", "description": "..."}}
@@ -183,9 +185,11 @@ def _moment_line(i: int, m: dict[str, Any]) -> str:
             f"\"{' / '.join(m.get('lines') or [])}\"")
 
 
-def write_script(client, cands: list[tuple[str, dict[str, Any]]], feedback: str = "") -> tuple[dict[str, Any], str]:
+def write_script(client, cands: list[tuple[str, dict[str, Any]]], feedback: str = "",
+                 recent_titles: list[str] | None = None) -> tuple[dict[str, Any], str]:
     listing = "\n".join(_moment_line(i, m) for i, (_, m) in enumerate(cands))
-    prompt = SCRIPT_PROMPT.format(moments=listing, n=MOMENTS_PER_VIDEO,
+    used = "; ".join(f'"{t}"' for t in (recent_titles or [])[-12:]) or "(none)"
+    prompt = SCRIPT_PROMPT.format(moments=listing, n=MOMENTS_PER_VIDEO, recent_titles=used,
                                   feedback=("\nAN EDITOR REJECTED THE LAST DRAFT. Fix this:\n" + feedback) if feedback else "")
     data, model = _json_call(client, vn.SCRIPT_MODELS[:3], prompt, 0.8)
     order = []
@@ -333,6 +337,20 @@ def _concat_videos(parts: list[str], out: str, list_path: str) -> None:
     _ff(["-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", out], "concat", timeout=600)
 
 
+DEFAULT_MOMENT_SUB_CROP = 0.16  # story walkthroughs always have burned-in dialogue subtitles
+
+
+def moment_sub_crop(m: dict[str, Any]) -> float:
+    """sub_crop of a moment. The detector sometimes misses the subtitles (moment_gi5sORTrvjI_5224: None, but
+    "You're f***ing out!" visible in the Dec 10 test render), and every moment is spoken dialogue from a
+    walkthrough with subtitles on -> fall back to the largest crop measured on the same source, else 0.16."""
+    if m.get("sub_crop"):
+        return float(m["sub_crop"])
+    same = [float(v["sub_crop"]) for v in load_index().values()
+            if v.get("source") == m.get("source") and v.get("sub_crop")]
+    return max(same) if same else DEFAULT_MOMENT_SUB_CROP
+
+
 def _cta_clip(broll_dir: str) -> tuple[str, Any]:
     """Bright, sharp library clip under the like & subscribe outro."""
     from clip_index import load_index as load_broll_index, quality_score, usable
@@ -357,7 +375,8 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
 
     best, best_rev, model_used, feedback = None, None, "", ""
     for attempt in range(3):
-        data, model_used = write_script(client, cands, feedback)
+        data, model_used = write_script(client, cands, feedback, recent_titles=[
+            str(h.get("title")) for h in (history or []) if isinstance(h, dict) and h.get("title")])
         rev = review(client, data, cands)
         if best_rev is None or rev["score"] > best_rev["score"] or (rev["ok"] and not best_rev["ok"]):
             best, best_rev = data, rev
@@ -393,7 +412,7 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
         freeze = _frames(max(0.0, lead - speech_s))
         length = _frames(freeze + punch_end(m) - start)
         pv, pa = os.path.join(temp_dir, f"{run_id}_m{i}.mp4"), os.path.join(temp_dir, f"{run_id}_m{i}.wav")
-        render_segment(src, start, freeze, length, m.get("sub_crop"), n_wav, lead, pv, pa)
+        render_segment(src, start, freeze, length, moment_sub_crop(m), n_wav, lead, pv, pa)
         parts_v.append(pv)
         parts_a.append(pa)
         game_t0 = t + freeze + (speech_s - start)
