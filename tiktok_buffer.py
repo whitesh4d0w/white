@@ -7,6 +7,7 @@ tiktok_buffer.py - Automated TikTok Posting via Buffer GraphQL API.
 import os
 import sys
 import json
+import time
 import urllib.request
 import urllib.error
 import subprocess
@@ -179,12 +180,17 @@ def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
             raise RuntimeError("přeskočeno")
         print("  [3/4] Zkouším Litterbox (72h)...")
         cmd_lit = ["curl", "-s", "--max-time", "120", "-A", "Mozilla/5.0", "-F", "reqtype=fileupload", "-F", "time=72h", "-F", f"fileToUpload=@{str(video_p)}", "https://litterbox.catbox.moe/resources/internals/api.php"]
-        res = subprocess.run(cmd_lit, capture_output=True, text=True)
-        url = res.stdout.strip()
-        if res.returncode == 0 and url.startswith("http"):
-            print(f"  -> Litterbox úspěch: {url}")
-            return url
-        print(f"  ⚠️ Litterbox nevratil odkaz (curl {res.returncode}): {url[:160]}")
+        # Often the only host Buffer can read, and its HTTP 500s come and go -> wait and try again.
+        for wait in (0, 30, 90):
+            if wait:
+                print(f"  ⏳ Litterbox: dalsi pokus za {wait} s...")
+                time.sleep(wait)
+            res = subprocess.run(cmd_lit, capture_output=True, text=True)
+            url = res.stdout.strip()
+            if res.returncode == 0 and url.startswith("http"):
+                print(f"  -> Litterbox úspěch: {url}")
+                return url
+            print(f"  ⚠️ Litterbox nevratil odkaz (curl {res.returncode}): {url[:160]}")
     except Exception as e:
         print(f"  ⚠️ Litterbox selhalo: {e}")
 
