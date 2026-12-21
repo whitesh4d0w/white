@@ -61,6 +61,7 @@ for r in qa_gate.read_log($H):
     ;;
   summary)    $PY morning_summary.py --print 2>&1 | redact ;;
   analytics)  $PY analytics_engine.py 2>&1 | redact | tail -n 60 ;;
+  reach)      $PY reach_check.py 2>&1 | grep -v -i warning | redact ;;
   trends)     $PY -c "
 import json; d=json.load(open('trends.json'))
 for t in d.get('topics', []): print('-', t.get('category'), t.get('angle'), t.get('topic'))" 2>&1 | redact ;;
@@ -137,7 +138,7 @@ t = load_tuning(); print('OK, platne:', json.dumps(t, ensure_ascii=False)); prin
     ;;
   *)
     sed -n '2,4p' "$0"
-    echo "prikazy: status | logs [h] | qa [h] | summary | analytics | trends | restart | retag | retag-all |"
+    echo "prikazy: status | logs [h] | qa [h] | summary | analytics | reach | trends | restart | retag | retag-all |"
     echo "         cleanup | tuning-check | tuning-commit MSG | autofix-sync | autofix-diff | autofix-check |"
     echo "         autofix-commit MSG | autofix-dryrun [short|long] | notify TEXT|-"
     ;;

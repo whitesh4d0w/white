@@ -1309,6 +1309,7 @@ def _publish_prepared(q_path: str, meta: dict, history: list, schedule, privacy:
         topic=meta.get("topic"), angle=meta.get("angle"), topic_source=meta.get("topic_source"),
         hook_text=meta.get("hook_text"), hook_line=meta.get("hook_line"), duration=meta.get("duration"),
         length_variant=meta.get("length_variant"), cta_line=meta.get("cta_line"), from_queue=True,
+        music=meta.get("music") or "Newer Wave",
     )
     _report(dry_run=False, ok=True, slot=schedule, title=q_title, url=vid_url, metrics=dict(qa, source=source))
     if os.getenv("BUFFER_API_KEY"):
@@ -1698,6 +1699,7 @@ def _run_cycle_locked(
                 topic=(topic or {}).get("topic"), angle=(topic or {}).get("angle"),
                 topic_source=(topic or {}).get("source"), hook_text=hook_text, hook_line=hook_line,
                 duration=round(float(total_dur or 0.0), 1), length_variant=length_variant, cta_line=cta_line,
+                music=LAST_MUSIC_NAME,
             )
             print(f"-> Téma '{title}' úspěšně uloženo do historie kanálu.")
             _report(dry_run=False, ok=True, slot=schedule, title=title, url=vid_url, metrics=qa_metrics)
