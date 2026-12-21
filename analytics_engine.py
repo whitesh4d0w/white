@@ -52,7 +52,7 @@ def length_variant_of(entry: dict[str, Any]) -> str | None:
     if dur <= 0:
         return None
     return "long" if dur >= LONG_FROM_SEC else "short"
-METRICS = "views,averageViewPercentage,averageViewDuration,likes,shares,subscribersGained"
+METRICS = "views,engagedViews,averageViewPercentage,averageViewDuration,likes,shares,subscribersGained"
 
 
 def _norm_title(t: str) -> str:
@@ -144,6 +144,9 @@ def refresh_performance(history: list[dict] | None = None) -> dict[str, dict[str
             "published": u["published"],
             "views": m.get("views", 0.0),
             "avg_view_pct": m.get("averageViewPercentage", 0.0),
+            # engagedViews / views = viewers who did not swipe in the first seconds: the number that decides
+            # whether YouTube pushes a Short past its ~1k test batch (Dec 2026: 47-64 % on every video).
+            "engaged_pct": round(100.0 * m.get("engagedViews", 0.0) / m["views"], 1) if m.get("views") else None,
             "avg_view_sec": m.get("averageViewDuration", 0.0),
             "likes": m.get("likes", 0.0),
             "shares": m.get("shares", 0.0),
@@ -162,10 +165,13 @@ def refresh_performance(history: list[dict] | None = None) -> dict[str, dict[str
 
 
 def _score(r: dict[str, Any]) -> float:
-    # Reach (log views) x how much of the Short people watched. Shorts replays push "average % viewed" above 100 %
-    # on tiny videos (a few people looping), so it is capped at 100 and only scales the score by 0.6-1.0.
-    avp = min(max(r.get("avg_view_pct", 0.0), 0.0), 100.0)
-    return math.log10(r.get("views", 0) + 10) * (0.6 + 0.4 * avp / 100.0)
+    # Reach (log views) x how well the Short held people. Since 2026-12-21 mostly the engaged share (did not swipe
+    # in the first seconds): every video got the same ~1k test batch, so views alone could not tell them apart.
+    # "average % viewed" is capped at 100 (tiny looping videos exceed it) and only adds a little.
+    avp = min(max(r.get("avg_view_pct", 0.0), 0.0), 100.0) / 100.0
+    eng = r.get("engaged_pct")
+    hold = 0.6 + 0.4 * avp if eng is None else 0.25 + 0.6 * float(eng) / 100.0 + 0.15 * avp
+    return math.log10(r.get("views", 0) + 10) * hold
 
 
 def _age_hours(r: dict[str, Any]) -> float:
@@ -177,7 +183,9 @@ def _age_hours(r: dict[str, Any]) -> float:
 
 
 def summarize(perf: dict[str, dict[str, Any]], window_days: int = 30) -> dict[str, Any] | None:
-    settled = [r for r in perf.values() if MIN_AGE_HOURS <= _age_hours(r) <= window_days * 24]
+    # Analytics lags ~2-3 days: 0 views on a 2-day-old video is missing data, not a flop.
+    settled = [r for r in perf.values() if MIN_AGE_HOURS <= _age_hours(r) <= window_days * 24
+               and (r.get("views", 0) > 0 or _age_hours(r) > 96)]
     if len(settled) < 4:
         return None
     for r in settled:
@@ -201,6 +209,8 @@ def summarize(perf: dict[str, dict[str, Any]], window_days: int = 30) -> dict[st
         clean_title = re.sub(r"#\w+", "", r["title"]).strip()
         bits = ['"' + clean_title + '"', f'{int(r["views"])} views',
                 f'{min(r["avg_view_pct"], 100):.0f}%+ avg viewed' if r["avg_view_pct"] > 100 else f'{r["avg_view_pct"]:.0f}% avg viewed']
+        if r.get("engaged_pct") is not None:
+            bits.append(f'{r["engaged_pct"]:.0f}% did not swipe away')
         if r.get("hook_line"):
             bits.append(f'hook: "{r["hook_line"]}"')
         if r.get("angle"):
