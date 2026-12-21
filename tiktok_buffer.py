@@ -131,85 +131,79 @@ def get_tiktok_channel_id(channel_filter: str = None) -> str:
     return tiktok_channels[0]["id"]
 
 
+def _curl(args: list, timeout: int = 120) -> tuple:
+    res = subprocess.run(["curl", "-s", "--max-time", str(timeout), "-A", "Mozilla/5.0", *args],
+                         capture_output=True, text=True)
+    return res.returncode, res.stdout.strip()
+
+
+def _litterbox(video_p: Path) -> str:
+    # Temporary (72 h), the host Buffer reads reliably; its HTTP 500s come and go -> wait and try again.
+    for wait in (0, 30, 90):
+        if wait:
+            print(f"  ⏳ Litterbox: dalsi pokus za {wait} s...")
+            time.sleep(wait)
+        rc, out = _curl(["-F", "reqtype=fileupload", "-F", "time=72h", "-F", f"fileToUpload=@{video_p}",
+                         "https://litterbox.catbox.moe/resources/internals/api.php"])
+        if rc == 0 and out.startswith("http"):
+            return out
+        print(f"  ⚠️ Litterbox nevratil odkaz (curl {rc}): {out[:160]}")
+    return ""
+
+
+def _catbox(video_p: Path) -> str:
+    # Same operator as Litterbox but permanent (anonymous, random name); the video is public on YouTube anyway.
+    rc, out = _curl(["-F", "reqtype=fileupload", "-F", f"fileToUpload=@{video_p}", "https://catbox.moe/user/api.php"])
+    if rc == 0 and out.startswith("http"):
+        return out
+    print(f"  ⚠️ Catbox nevratil odkaz (curl {rc}): {out[:160]}")
+    return ""
+
+
+def _tmpfiles(video_p: Path) -> str:
+    rc, out = _curl(["-F", f"file=@{video_p}", "https://tmpfiles.org/api/v1/upload"])
+    if rc == 0 and out.startswith("{"):
+        data = json.loads(out)
+        if data.get("status") == "success":
+            return data["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
+    print(f"  ⚠️ Tmpfiles nevratil odkaz (curl {rc}): {out[:160]}")
+    return ""
+
+
+def _x0(video_p: Path) -> str:
+    rc, out = _curl(["-F", f"file=@{video_p}", "https://x0.at"])
+    if rc == 0 and out.startswith("http"):
+        return out
+    print(f"  ⚠️ x0.at nevratil odkaz (curl {rc}): {out[:160]}")
+    return ""
+
+
+# Order by what Buffer can actually read (Dec 2026): uguu.se is gone (no DNS for the domain since ~Dec 19),
+# Buffer cannot read tmpfiles links, x0.at is often down or returns 413.
+HOSTS = [("litter.catbox", "Litterbox (72h)", _litterbox), ("files.catbox", "Catbox", _catbox),
+         ("tmpfiles", "tmpfiles.org", _tmpfiles), ("x0.at", "x0.at", _x0)]
+
+
 def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
-    """Nahraje video pomocí spolehlivého multi-hosting řetězce (Uguu -> tmpfiles -> Litterbox 72h -> x0.at).
-    `skip` = hosty (část domény), jejichž odkaz už Buffer nedokázal přečíst."""
+    """Upload the video to the first working host from HOSTS and return a public link for Buffer.
+    `skip` = host keys whose link Buffer already could not read."""
     video_p = Path(video_path).resolve()
     if not video_p.exists():
         raise FileNotFoundError(f"Video neexistuje: {video_p}")
-
-    file_size_mb = video_p.stat().st_size / (1024 * 1024)
-    print(f"📦 Nahrávám video ({file_size_mb:.1f} MB) pro veřejný odkaz pro Buffer...")
-
-    # 1. Primární poskytovatel: Uguu.se (jediný spolehlivě prochází přes Buffer validaci, retence 3h nevadí při shareNow)
-    try:
-        if "uguu" in skip:
-            raise RuntimeError("přeskočeno")
-        print("  [1/4] Zkouším Uguu.se...")
-        cmd_uguu = ["curl", "-s", "--max-time", "90", "-F", f"files[]=@{str(video_p)}", "https://uguu.se/upload.php"]
-        res = subprocess.run(cmd_uguu, capture_output=True, text=True)
-        if res.returncode == 0 and res.stdout.strip().startswith("{"):
-            data = json.loads(res.stdout)
-            if data.get("success") and data.get("files"):
-                url = data["files"][0]["url"]
-                print(f"  -> Uguu.se úspěch: {url}")
-                return url
-        print(f"  ⚠️ Uguu.se nevratil odkaz (curl {res.returncode}): {res.stdout.strip()[:160]}")
-    except Exception as e:
-        print(f"  ⚠️ Uguu.se selhalo: {e}")
-
-    # 2. Záložní poskytovatel 1: Tmpfiles.org
-    try:
-        if "tmpfiles" in skip:
-            raise RuntimeError("přeskočeno")
-        print("  [2/4] Zkouším tmpfiles.org...")
-        cmd_tmp = ["curl", "-s", "--max-time", "120", "-F", f"file=@{str(video_p)}", "https://tmpfiles.org/api/v1/upload"]
-        res = subprocess.run(cmd_tmp, capture_output=True, text=True)
-        if res.returncode == 0 and res.stdout:
-            res_json = json.loads(res.stdout)
-            if res_json.get("status") == "success":
-                direct_url = res_json["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
-                print(f"  -> Tmpfiles.org úspěch: {direct_url}")
-                return direct_url
-    except Exception as e:
-        print(f"  ⚠️ Tmpfiles.org selhalo: {e}")
-
-    # 3. Záložní poskytovatel 2: Litterbox (max 1 GB, dočasný 72h hosting od Catboxu)
-    try:
-        if "catbox" in skip:
-            raise RuntimeError("přeskočeno")
-        print("  [3/4] Zkouším Litterbox (72h)...")
-        cmd_lit = ["curl", "-s", "--max-time", "120", "-A", "Mozilla/5.0", "-F", "reqtype=fileupload", "-F", "time=72h", "-F", f"fileToUpload=@{str(video_p)}", "https://litterbox.catbox.moe/resources/internals/api.php"]
-        # Often the only host Buffer can read, and its HTTP 500s come and go -> wait and try again.
-        for wait in (0, 30, 90):
-            if wait:
-                print(f"  ⏳ Litterbox: dalsi pokus za {wait} s...")
-                time.sleep(wait)
-            res = subprocess.run(cmd_lit, capture_output=True, text=True)
-            url = res.stdout.strip()
-            if res.returncode == 0 and url.startswith("http"):
-                print(f"  -> Litterbox úspěch: {url}")
-                return url
-            print(f"  ⚠️ Litterbox nevratil odkaz (curl {res.returncode}): {url[:160]}")
-    except Exception as e:
-        print(f"  ⚠️ Litterbox selhalo: {e}")
-
-    # 4. Záložní poskytovatel 3: x0.at
-    try:
-        if "x0.at" in skip:
-            raise RuntimeError("přeskočeno")
-        print("  [4/4] Zkouším x0.at...")
-        cmd_x0 = ["curl", "-s", "--max-time", "120", "-F", f"file=@{str(video_p)}", "https://x0.at"]
-        res = subprocess.run(cmd_x0, capture_output=True, text=True)
-        url = res.stdout.strip()
-        if res.returncode == 0 and url.startswith("http"):
-            print(f"  -> x0.at úspěch: {url}")
+    print(f"📦 Nahrávám video ({video_p.stat().st_size / (1024 * 1024):.1f} MB) pro veřejný odkaz pro Buffer...")
+    for n, (key, name, fn) in enumerate(HOSTS, 1):
+        if key in skip:
+            continue
+        print(f"  [{n}/{len(HOSTS)}] Zkouším {name}...")
+        try:
+            url = fn(video_p)
+        except Exception as e:
+            print(f"  ⚠️ {name} selhalo: {e}")
+            url = ""
+        if url:
+            print(f"  -> {name} úspěch: {url}")
             return url
-        print(f"  ⚠️ x0.at nevratil odkaz (curl {res.returncode}): {url[:160]}")
-    except Exception as e:
-        print(f"  ⚠️ x0.at selhalo: {e}")
-
-    raise RuntimeError("Všichni 4 hostingoví poskytovatelé pro Buffer selhali! Zkontroluj internetové připojení.")
+    raise RuntimeError(f"Všichni {len(HOSTS)} hostingoví poskytovatelé pro Buffer selhali!")
 
 
 def post_video_to_buffer_queue(video_path: str, caption: str, channel_filter: str = None) -> dict:
@@ -259,7 +253,7 @@ def post_video_to_buffer_queue(video_path: str, caption: str, channel_filter: st
         create_post = result.get("createPost", {})
 
         # Jen u nečitelného odkazu (post nevznikl) zkusíme jiný hosting
-        host = next((h for h in ("uguu", "tmpfiles", "catbox", "x0.at") if h in video_url), None)
+        host = next((k for k, _, _ in HOSTS if k in video_url), None)
         if host and host not in rejected and "could not be read" in create_post.get("message", ""):
             print(f"  ⚠️ Buffer nepřečetl odkaz z {host}, zkouším další hosting...")
             rejected.append(host)
