@@ -483,6 +483,7 @@ def choose_topic(
     learning: dict[str, Any] | None = None,
     min_clips: int = 8,
     rng: random.Random | None = None,
+    fresh_counts: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Weighted pick: fresh trends > evergreen pool, x learned category/angle weights, no recent repeats."""
     rng = rng or random.Random()
@@ -524,6 +525,10 @@ def choose_topic(
             * float(tun_w.get(t["angle"], 1.0))
         if t["category"] == last_cat:
             w *= 0.5  # variety: avoid the same pillar twice in a row
+        if fresh_counts is not None:
+            # Few clips not seen in the last videos -> the video would reuse footage (Dec 2026: police topics
+            # 6 of 16 classic videos on 14 police clips, 10 of 11 clips repeated). Full weight from 15 fresh clips.
+            w *= max(0.2, min(1.0, fresh_counts.get(t["category"], 0) / 15.0))
         weighted.append((max(w, 0.01), t))
     total = sum(w for w, _ in weighted)
     r = rng.uniform(0, total)

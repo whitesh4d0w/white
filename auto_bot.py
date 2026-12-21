@@ -1504,10 +1504,16 @@ def _run_cycle_locked(
         from video_narrator import _load_api_key, discover_broll_clips
         from gemini_client import make_client
         _tclient = make_client(_load_api_key(api_key=key, broll_dir=BROLL_DIR))
-        clip_counts = {}
+        clip_counts, fresh_counts = {}, {}
+        from video_narrator import _extract_recent_history, RECENT_CLIP_VIDEOS
+        _rec = _extract_recent_history(history)[0]
+        _cut = max(_rec.values(), default=0) - RECENT_CLIP_VIDEOS
         for _c in discover_broll_clips(BROLL_DIR):
             clip_counts[_c["category"]] = clip_counts.get(_c["category"], 0) + 1
-        topic = choose_topic(history, clip_counts, trends=load_trends(_tclient), learning=learning)
+            if _rec.get(_c["clip_name"], 0) <= _cut:
+                fresh_counts[_c["category"]] = fresh_counts.get(_c["category"], 0) + 1
+        topic = choose_topic(history, clip_counts, trends=load_trends(_tclient), learning=learning,
+                             fresh_counts=fresh_counts)
         if topic:
             print(f"🎯 Téma: [{topic['source']} | {topic['category']} | {topic['angle']}] {topic['topic']}")
             # top3 / stop_doing / gta5_vs_6 only with >= 3 verified facts (1 grounded search), else watch_closely
