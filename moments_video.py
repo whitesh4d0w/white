@@ -370,6 +370,63 @@ def punch_window(m: dict[str, Any]) -> tuple[float, float] | None:
     return None
 
 
+def teaser_window(m: dict[str, Any], max_len: float) -> tuple[float, float] | None:
+    """Cold-open window: the whole punchline if short enough, else its last line (" / "), else its last words.
+    None when the punchline text there has a swear word the Whisper timings miss (it could not be bleeped)."""
+    win = _teaser_window(m, max_len)
+    if not win:
+        return None
+    timed = " ".join(str(w.get("w", "")) for w in m.get("words") or [] if win[0] - 0.3 <= float(w["s"]) <= win[1])
+    if not _PROFANITY.search(timed):
+        parts = [p_ for p_ in str(m.get("punchline") or "").split("/") if p_.strip()]
+        text = str(m.get("punchline") or "") if punch_window(m) == win else (parts[-1] if parts else "")
+        if _PROFANITY.search(text) and not _PROFANITY.search(" ".join(parts[:-1]) if punch_window(m) != win else ""):
+            return None
+    return win
+
+
+def _teaser_window(m: dict[str, Any], max_len: float) -> tuple[float, float] | None:
+    win = punch_window(m)
+    if not win:
+        return None
+    if win[1] - win[0] <= max_len:
+        return win
+    words = [w for w in m.get("words") or [] if win[0] <= float(w["s"]) and float(w["e"]) <= win[1] + 0.01]
+    parts = [p_ for p_ in str(m.get("punchline") or "").split("/") if p_.strip()]
+    if len(parts) > 1:
+        last = punch_window(dict(m, punchline=parts[-1]))
+        if last and last[0] >= win[0] and last[1] - last[0] <= max_len:
+            return last
+    tail = []
+    for w in reversed(words):  # last words up to max_len, on word boundaries
+        if win[1] - float(w["s"]) > max_len:
+            break
+        tail.insert(0, w)
+    if len(tail) >= 2:
+        return float(tail[0]["s"]), win[1]
+    return None
+
+
+def bleep_profanity(wav: str, words: list[dict[str, Any]], offset: float) -> int:
+    """Mute profane words in `wav` (word times - offset) and lay a 1 kHz beep over them; returns the count.
+    Used for the cold-open teaser: strong profanity in the first seconds = limited ads after YPP."""
+    spans = [(max(0.0, float(w["s"]) - offset - 0.03), float(w["e"]) - offset + 0.03)
+             for w in words if _PROFANITY.search(str(w.get("w", "")))]
+    spans = [(a, b) for a, b in spans if b > 0]
+    if not spans:
+        return 0
+    cond = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in spans)
+    tmp = wav + ".bleep.wav"
+    sr = vn.SAMPLE_RATE
+    fc = (f"[0:a]volume=enable='{cond}':volume=0[m];"
+          f"aevalsrc='0.22*sin(2*PI*1000*t)*gt({cond},0)':s={sr}:d=10[b];"
+          f"[m][b]amix=inputs=2:duration=first:normalize=0[a]")
+    _ff(["-i", wav, "-filter_complex", fc, "-map", "[a]", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", tmp],
+        "bleep")
+    os.replace(tmp, wav)
+    return len(spans)
+
+
 def _concat_videos(parts: list[str], out: str, list_path: str) -> None:
     with open(list_path, "w", encoding="utf-8") as fh:
         for p in parts:
@@ -446,17 +503,24 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
         for i, ln in enumerate(lines):
             wav = os.path.join(temp_dir, f"{run_id}_n{i}.wav")
             tts.append((wav, vn.synthesize_segment_audio(client, ln, wav + ".raw", wav, voice)))
-    cta_wav, cta_line, cta_dur = vn.get_cta_audio(client, temp_dir, run_id, voice, history)
+    if vn.SPOKEN_CTA_OUTRO:
+        cta_wav, cta_line, cta_dur = vn.get_cta_audio(client, temp_dir, run_id, voice, history)
+    else:
+        cta_line = vn.CTA_BADGE_LINE  # the last moment ends 1 s after its punchline and carries the badge
 
     parts_v, parts_a, segments, subs = [], [], [], []
     t = 0.0
     t_name, t_m = picked[-1]
-    win = punch_window(t_m)
-    if win and win[1] - win[0] <= TEASER_MAX - 0.4:
+    win = teaser_window(t_m, TEASER_MAX - 0.4)
+    if win:
         t_start = max(0.0, win[0] - 0.25)
         t_len = _frames(min(TEASER_MAX, win[1] + 0.45 - t_start))
         pv, pa = os.path.join(temp_dir, f"{run_id}_teaser.mp4"), os.path.join(temp_dir, f"{run_id}_teaser.wav")
         render_segment(os.path.join(MOMENTS_DIR, t_name), t_start, 0.0, t_len, moment_sub_crop(t_m), None, 0.0, pv, pa)
+        n_bleep = bleep_profanity(pa, [w for w in t_m.get("words") or []
+                                       if t_start <= float(w["s"]) < t_start + t_len], t_start)
+        if n_bleep:
+            print(f"   [Momenty] studeny start: {n_bleep}x vypipano", flush=True)
         parts_v.append(pv)
         parts_a.append(pa)
         segments.append({"index": 0, "clip_name": t_name, "duration": t_len, "start_time": 0.0, "end_time": t_len,
@@ -493,17 +557,20 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
             subs.append({"start_time": timed[0]["start"], "end_time": t + length, "narration": "", "timed_words": timed})
         t += length
 
-    cta_src, cta_crop = _cta_clip(broll_dir)
-    cta_len = _frames(cta_dur + 0.5)
-    pv, pa = os.path.join(temp_dir, f"{run_id}_cta.mp4"), os.path.join(temp_dir, f"{run_id}_cta.wav")
-    render_segment(cta_src, 0.3, 0.0, cta_len, cta_crop, cta_wav, 99.0, pv, pa, game_audio=False)
-    parts_v.append(pv)
-    parts_a.append(pa)
-    segments.append({"index": len(segments), "clip_name": os.path.basename(cta_src), "duration": cta_len,
-                     "start_time": t, "end_time": t + cta_len, "visual_summary": "CTA outro", "narration": cta_line,
-                     "is_cta": True})
-    subs.append({"start_time": t, "end_time": t + cta_len, "narration": cta_line})
-    t += cta_len
+    if vn.SPOKEN_CTA_OUTRO:
+        cta_src, cta_crop = _cta_clip(broll_dir)
+        cta_len = _frames(cta_dur + 0.5)
+        pv, pa = os.path.join(temp_dir, f"{run_id}_cta.mp4"), os.path.join(temp_dir, f"{run_id}_cta.wav")
+        render_segment(cta_src, 0.3, 0.0, cta_len, cta_crop, cta_wav, 99.0, pv, pa, game_audio=False)
+        parts_v.append(pv)
+        parts_a.append(pa)
+        segments.append({"index": len(segments), "clip_name": os.path.basename(cta_src), "duration": cta_len,
+                         "start_time": t, "end_time": t + cta_len, "visual_summary": "CTA outro",
+                         "narration": cta_line, "is_cta": True})
+        subs.append({"start_time": t, "end_time": t + cta_len, "narration": cta_line})
+        t += cta_len
+    else:
+        segments[-1]["cta_badge"] = True
 
     synced = os.path.join(temp_dir, f"{run_id}_synced.mp4")
     _concat_videos(parts_v, synced, os.path.join(temp_dir, f"{run_id}_list.txt"))

@@ -126,6 +126,13 @@ CTA_LINES = [
 ]
 CTA_CACHE_DIR = os.path.join(CONFIG_BASE_DIR, "assets", "cta")
 
+# Spoken outro off (2026-12-21): Analytics retention showed a median of only 48 % of the viewers who reached the
+# ~3 s "like and subscribe" outro stayed to the end (the two best Shorts, made before the outro, kept ~98 %),
+# and it brought 24 subs in 47k views. Shorts reward completion and loops, so the video now ends on the payoff;
+# the CTA is the LIKE & SUBSCRIBE badge over the last 3.2 s (whisper_engine). True = old outro back.
+SPOKEN_CTA_OUTRO = False
+CTA_BADGE_LINE = "badge: LIKE & SUBSCRIBE | DAILY GTA 6"
+
 
 def is_billing_exhausted(err_text: str) -> bool:
     """402 / prepaid credits gone: account-wide, no model or retry can succeed -> stop immediately."""
@@ -794,8 +801,8 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
    clip shows them.
 7. FINAL BEAT: the payoff - the most satisfying fact or tip of the Short, as one complete sentence (same word limit).
    Its clip must be bright and sharp: never a clip marked LOW QUALITY.
-   Do NOT write any call to action and never mention like/subscribe/comment: a fixed "like and subscribe"
-   outro is added automatically after your last beat.
+   Do NOT write any call to action and never mention like/subscribe/comment. The Short ends right after your
+   last beat and loops back to beat 0, so end on the payoff - no wrap-up, no "so yeah", no outro.
 8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds, over the FIRST clip. It must
    add curiosity AND be visibly true in that first clip at second 0 (a "CARS HYDROPLANE NOW" hook over a dry sunny
    street makes viewers swipe: ~45 % leave in the first seconds on this channel). Not a repeat of the title
@@ -2412,29 +2419,34 @@ def create_narrated_video_sequence(
         })
 
     # Fixed like & subscribe outro on a fresh candidate clip (cached TTS, never written by the scriptwriter).
-    cta_wav, cta_text, cta_dur = get_cta_audio(client, temp_dir, run_id, voice=voice, history=history)
-    # CTA over the best-looking clip of this video (brightest + sharpest), not the one that just played.
-    last_name = chosen_plan[-1]["clip_name"] if chosen_plan else ""
-    cta_pool = [c for c in chosen_plan if c["clip_name"] != last_name] or chosen_plan
-    cta_clip = max(cta_pool, key=_quality_score)
-    segment_wavs.append(cta_wav)
-    segments.append({
-        "index": len(segments),
-        "clip_path": cta_clip["clip_path"],
-        "clip_name": cta_clip["clip_name"],
-        "src_dur": cta_clip["src_dur"],
-        "start_trim": 0.0,
-        "effect": "zoom",
-        "sub_crop": cta_clip.get("sub_crop"),
-        "visual_summary": "CTA outro",
-        "narration": cta_text,
-        "start_time": round(timeline_cursor, 6),
-        "end_time": round(timeline_cursor + cta_dur, 6),
-        "duration": round(cta_dur, 6),
-        "audio_path": cta_wav,
-        "is_cta": True,
-    })
-    timeline_cursor += cta_dur
+    # Off by default (SPOKEN_CTA_OUTRO): the last beat then carries the CTA badge and the Short loops.
+    if not SPOKEN_CTA_OUTRO and segments:
+        segments[-1]["cta_badge"] = True
+        cta_text = CTA_BADGE_LINE
+    else:
+        cta_wav, cta_text, cta_dur = get_cta_audio(client, temp_dir, run_id, voice=voice, history=history)
+        # CTA over the best-looking clip of this video (brightest + sharpest), not the one that just played.
+        last_name = chosen_plan[-1]["clip_name"] if chosen_plan else ""
+        cta_pool = [c for c in chosen_plan if c["clip_name"] != last_name] or chosen_plan
+        cta_clip = max(cta_pool, key=_quality_score)
+        segment_wavs.append(cta_wav)
+        segments.append({
+            "index": len(segments),
+            "clip_path": cta_clip["clip_path"],
+            "clip_name": cta_clip["clip_name"],
+            "src_dur": cta_clip["src_dur"],
+            "start_trim": 0.0,
+            "effect": "zoom",
+            "sub_crop": cta_clip.get("sub_crop"),
+            "visual_summary": "CTA outro",
+            "narration": cta_text,
+            "start_time": round(timeline_cursor, 6),
+            "end_time": round(timeline_cursor + cta_dur, 6),
+            "duration": round(cta_dur, 6),
+            "audio_path": cta_wav,
+            "is_cta": True,
+        })
+        timeline_cursor += cta_dur
 
     total_duration = round(concatenate_wav_segments(segment_wavs, combined_audio_path), 6)
 

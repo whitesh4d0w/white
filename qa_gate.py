@@ -5,7 +5,8 @@ to the reserve video or (script score only) the best attempt; technically broken
 
 Checks:
   1. script score from the cheap reviewer (video_narrator.review_script) >= 7 and all hard rules passed
-  2. CTA outro present at the end and really inside the rendered file
+  2. CTA at the end: the LIKE & SUBSCRIBE badge on the last beat (cta_badge, default since 2026-12-21) or the
+     old spoken outro (is_cta, video_narrator.SPOKEN_CTA_OUTRO), really inside the rendered file
   3. length inside 15-62 s (outside the variant's range only relabels the variant)
   4. no clip with burned-in dialogue subtitles that are not cropped away (sub_crop), no untagged / skip clip
   5. the render itself: video + audio stream, duration matches the timeline
@@ -23,7 +24,7 @@ from typing import Any
 BASE_DIR = Path(__file__).resolve().parent
 QA_LOG = BASE_DIR / "qa_log.jsonl"
 MIN_SCRIPT_SCORE = 7
-LENGTH_BOUNDS = {"short": (20.0, 42.0), "long": (36.0, 62.0), "moments": (25.0, 62.0)}  # seconds, incl. the CTA outro
+LENGTH_BOUNDS = {"short": (17.0, 40.0), "long": (33.0, 60.0), "moments": (22.0, 60.0)}  # seconds (no spoken outro)
 SHORTS_BOUNDS = (15.0, 62.0)  # outside this the video is broken; a variant miss only relabels the variant
 
 
@@ -58,9 +59,10 @@ def check(narrated: dict[str, Any], out_path: str, broll_dir: str) -> tuple[bool
     # 2. CTA
     last = segments[-1] if segments else {}
     cta_problems: list[str] = []
-    if not last.get("is_cta"):
-        cta_problems.append("chybi CTA outro na konci")
-    elif float(last.get("duration") or 0) < 1.0:
+    has_cta = bool(last.get("is_cta") or last.get("cta_badge"))
+    if not has_cta:
+        cta_problems.append("chybi CTA na konci (odznak ani outro)")
+    elif last.get("is_cta") and float(last.get("duration") or 0) < 1.0:
         cta_problems.append(f"CTA prilis kratke ({float(last.get('duration') or 0):.1f} s)")
 
     # 3. length: missing the variant's range is not worth a skipped slot (owner, 2026-12-04: two Shorts every
@@ -107,7 +109,7 @@ def check(narrated: dict[str, Any], out_path: str, broll_dir: str) -> tuple[bool
     # hard_fail = technically broken (never public); otherwise only the script score/review failed, which a
     # live slot may still publish as the last resort (auto_bot.run_cycle) rather than skip the slot.
     metrics = {"score": score, "duration": round(total, 1), "render_duration": round(pr["duration"], 1),
-               "variant": variant, "cta": bool(last.get("is_cta")), "hard_fail": bool(hard)}
+               "variant": variant, "cta": has_cta, "hard_fail": bool(hard)}
     return (not reasons), reasons, metrics
 
 
