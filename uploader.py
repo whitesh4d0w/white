@@ -55,7 +55,7 @@ def parse_schedule_time(time_str: str) -> str:
     sched_utc = sched_local - timedelta(hours=1)
     return sched_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def upload_short(video_path: str, title: str, description: str = None, privacy: str = "public", schedule: str = None, delete_after: bool = True, category: str = None):
+def upload_short(video_path: str, title: str, description: str = None, privacy: str = "public", schedule: str = None, delete_after: bool = True, category: str = None, music: str = None):
     if not os.path.exists(video_path):
         print(f"Chyba: Video {video_path} neexistuje.")
         return None
@@ -79,8 +79,8 @@ def upload_short(video_path: str, title: str, description: str = None, privacy: 
         f"{teaser}\n\n"
         "👍 Like & subscribe for daily GTA 6 gameplay tips!\n\n"
         f"#GTA6 #GrandTheftAuto #Gaming #RockstarGames{cat_hashtag} #Shorts\n\n"
-        # Required by the CC BY 4.0 licence of the background track used by auto_bot.py
-        'Music: "Newer Wave" Kevin MacLeod (incompetech.com)\n'
+        # Required by the CC BY 4.0 licence of the background track (auto_bot.MUSIC_TRACKS rotates them)
+        f'Music: "{music or "Newer Wave"}" Kevin MacLeod (incompetech.com)\n'
         "Licensed under Creative Commons: By Attribution 4.0 License\n"
         "http://creativecommons.org/licenses/by/4.0/"
     )

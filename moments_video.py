@@ -129,6 +129,25 @@ def is_explicit(m: dict[str, Any]) -> bool:
     return bool(_EXPLICIT.search(" ".join(m.get("lines") or [])))
 
 
+_GENERIC_TITLE = re.compile(r"\b(zero|no) (filter|chill)\b|hold nothing back|say (whatever|the wildest)|"
+                            r"have no chill|unhinged|wildest things", re.I)
+_STOP = {"gta", "6", "the", "a", "an", "this", "these", "in", "of", "and", "is", "are", "have", "has", "to", "your",
+         "you", "when", "how", "why", "goes", "go", "s"}
+
+
+def stale_title(title: str, used_titles: list[str]) -> str:
+    """Reason why a moments title repeats the channel (generic 'no filter' family or >= 60 % word overlap), else ''.
+    Dec 2026: the prompt rule alone still gave 'Zero Chill' / 'Zero Filter' after 4 'no filter' titles."""
+    if _GENERIC_TITLE.search(title or ""):
+        return "generic 'no filter / zero chill' family"
+    words = {w for w in re.findall(r"[a-z0-9]+", (title or "").lower()) if w not in _STOP}
+    for old in used_titles:
+        ow = {w for w in re.findall(r"[a-z0-9]+", old.lower()) if w not in _STOP}
+        if words and ow and len(words & ow) / min(len(words), len(ow)) >= 0.6:
+            return f"too close to the used title \"{old}\""
+    return ""
+
+
 def free_moments(history: list[dict] | None) -> list[tuple[str, dict[str, Any]]]:
     used = used_moments(history)
     return [(k, v) for k, v in load_index().items()
@@ -374,10 +393,16 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
     client = make_client(vn._load_api_key(api_key=api_key, broll_dir=broll_dir))
 
     best, best_rev, model_used, feedback = None, None, "", ""
+    used_titles = [str(h.get("title")) for h in (history or []) if isinstance(h, dict) and h.get("title")]
     for attempt in range(3):
-        data, model_used = write_script(client, cands, feedback, recent_titles=[
-            str(h.get("title")) for h in (history or []) if isinstance(h, dict) and h.get("title")])
+        data, model_used = write_script(client, cands, feedback, recent_titles=used_titles)
         rev = review(client, data, cands)
+        why = stale_title(data.get("title", ""), used_titles)
+        if why:
+            rev = dict(rev, ok=False, score=min(int(rev.get("score") or 0), 6),
+                       problems=list(rev.get("problems") or []) + [
+                           f"Title repeats the channel ({why}): name the concrete situation instead."])
+            print(f"   [Momenty] titulek '{data.get('title')}' se opakuje ({why}).", flush=True)
         if best_rev is None or rev["score"] > best_rev["score"] or (rev["ok"] and not best_rev["ok"]):
             best, best_rev = data, rev
         if rev["ok"]:

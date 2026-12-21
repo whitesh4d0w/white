@@ -22,6 +22,7 @@ import subprocess
 import time
 import asyncio
 import urllib.request
+import urllib.parse
 from datetime import datetime
 
 from google import genai
@@ -771,18 +772,53 @@ def get_media_duration(file_path: str) -> float:
     except Exception:
         return 0.0
 
-def ensure_safe_bg_music() -> str:
-    if os.path.exists(SAFE_MUSIC_FILE) and os.path.getsize(SAFE_MUSIC_FILE) > 50000:
-        return SAFE_MUSIC_FILE
-    print(f"Stahuji bezpečnou ambientní hudbu (Kevin MacLeod - Newer Wave)...")
+# Kevin MacLeod (incompetech.com), CC BY 4.0: credit per track in the description (uploader.upload_short music=).
+# One track on all 55 videos (until 2026-12-21) made every Short sound identical -> rotate.
+MUSIC_TRACKS = [
+    ("track_01_newer_wave.mp3", "Newer Wave"),
+    ("track_02_equatorial.mp3", "Equatorial Complex"),
+    ("track_03_kick_shock.mp3", "Kick Shock"),
+    ("track_04_hackbeat.mp3", "Hackbeat"),
+    ("track_05_volatile_reaction.mp3", "Volatile Reaction"),
+    ("track_06_movement_proposition.mp3", "Movement Proposition"),
+    ("track_07_funkorama.mp3", "Funkorama"),
+    ("track_08_rhinoceros.mp3", "Rhinoceros"),
+]
+LAST_MUSIC_NAME = None  # track of the last ensure_safe_bg_music() call -> sidecar meta + description credit
+
+
+def _music_file(fname: str, name: str):
+    path = os.path.join(MUSIC_DIR, fname)
+    if os.path.exists(path) and os.path.getsize(path) > 50000:
+        return path
+    url = "https://incompetech.com/music/royalty-free/mp3-royaltyfree/" + urllib.parse.quote(name) + ".mp3"
     try:
-        req = urllib.request.Request(SAFE_MUSIC_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req) as resp, open(SAFE_MUSIC_FILE, "wb") as f:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(path + ".part", "wb") as f:
             f.write(resp.read())
-        return SAFE_MUSIC_FILE
+        if os.path.getsize(path + ".part") > 50000:
+            os.replace(path + ".part", path)  # a killed download never looks like a finished track
+            return path
     except Exception as e:
-        print(f"Varování: Hudbu se nepodařilo stáhnout ({e}).")
-        return None
+        print(f"Varování: skladbu {name} se nepodařilo stáhnout ({e}).")
+    return None
+
+
+def ensure_safe_bg_music() -> str:
+    """Random CC BY track (not the same as the previous render in this process); sets LAST_MUSIC_NAME."""
+    global LAST_MUSIC_NAME
+    tracks = [t for t in MUSIC_TRACKS if t[1] != LAST_MUSIC_NAME] or list(MUSIC_TRACKS)
+    random.shuffle(tracks)
+    for fname, name in tracks:
+        path = _music_file(fname, name)
+        if path:
+            LAST_MUSIC_NAME = name
+            print(f"🎵 Hudba: {name} (Kevin MacLeod, CC BY)")
+            return path
+    print("Varování: žádná hudba k dispozici.")
+    LAST_MUSIC_NAME = None
+    return None
+
 
 def _two_pass_render(video_inputs: list, v_filter: str, voice: str, sfx: str, music: str, dur: float,
                      output_path: str, label: str) -> bool:
@@ -1261,7 +1297,8 @@ def _publish_prepared(q_path: str, meta: dict, history: list, schedule, privacy:
     q_title = meta["title"]
     qa = dict(meta.get("qa") or {})
     vid_url = upload_short(q_path, title=q_title, description=meta.get("description", ""), privacy=privacy,
-                           schedule=schedule, delete_after=False, category=meta.get("category", "city"))
+                           schedule=schedule, delete_after=False, category=meta.get("category", "city"),
+                           music=meta.get("music"))
     if not vid_url:
         _report(dry_run=False, ok=False, slot=schedule, title=q_title,
                 reasons=[f"YouTube upload ({source}) nevratil URL"], metrics=qa)
@@ -1623,7 +1660,7 @@ def _run_cycle_locked(
                 "hook_text": hook_text, "hook_line": hook_line,
                 "duration": round(float((narrated or {}).get("total_duration") or total_dur or 0.0), 1),
                 "length_variant": (narrated or {}).get("length_variant", length_variant), "cta_line": cta_line,
-                "qa": qa}
+                "music": LAST_MUSIC_NAME, "qa": qa}
 
     # 3b. Quality gate: a failed live slot is retried by run_cycle (then reserve / best attempt).
     qa_metrics: dict = {}
@@ -1653,7 +1690,7 @@ def _run_cycle_locked(
     # 4. Upload & Uložení do historie
     if not skip_upload:
         print("\n[4/5] Nahrávám na YouTube (100% bezpečné pro monetizaci)...")
-        vid_url = upload_short(out_path, title=title, description=description, privacy=privacy, schedule=schedule, delete_after=False, category=category)
+        vid_url = upload_short(out_path, title=title, description=description, privacy=privacy, schedule=schedule, delete_after=False, category=category, music=LAST_MUSIC_NAME)
         if vid_url:
             save_to_history(
                 title, script, category=category, used_clips=used_clips, mode=chosen_mode,
