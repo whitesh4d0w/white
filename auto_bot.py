@@ -1029,7 +1029,7 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
 
 def _build_header_title(category: str) -> str:
     if category == "moments":
-        return "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | NO FILTER"
+        return "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | REAL GAME DIALOGUE"
     clean_cat = (category or "city").replace("_", " ").upper()
     return f"{{\\c&H0000F5FF&}}GTA 6{{\\c&H00FFFFFF&}} | {clean_cat}"
 

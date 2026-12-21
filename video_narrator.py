@@ -796,8 +796,10 @@ CRITICAL DIRECTOR & SCRIPTWRITER RULES:
    Its clip must be bright and sharp: never a clip marked LOW QUALITY.
    Do NOT write any call to action and never mention like/subscribe/comment: a fixed "like and subscribe"
    outro is added automatically after your last beat.
-8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds. It must add curiosity, not repeat the title
-   (e.g. "COPS PIT YOU NOW", "FREE SUPERCAR?", "DON'T SKIP THIS").
+8. "hook_text": 2-4 ALL-CAPS words shown huge on screen during the first 2 seconds, over the FIRST clip. It must
+   add curiosity AND be visibly true in that first clip at second 0 (a "CARS HYDROPLANE NOW" hook over a dry sunny
+   street makes viewers swipe: ~45 % leave in the first seconds on this channel). Not a repeat of the title
+   (e.g. "COPS PIT YOU NOW" over a PIT manoeuvre, "WATCH HIS TIRES" over a drifting car).
 9. "description": 1-2 teaser sentences + a discussion question (no hashtags, do not repeat the script).
 10. "category" must be one of: "cars", "police", "water", "heist", "city".
 11. No stage directions, timestamps, brackets, markdown, emojis or hashtags in narration.
@@ -1255,7 +1257,9 @@ BEATS (each beat is spoken over one gameplay clip; "clip shows" comes from an in
 
 Score 1-10 (10 = ready to publish; 9-10 only if a real viewer would not notice it was written by AI). Judge mainly:
 1. ONE TOPIC: every beat serves the same single topic (no unrelated detours, no generic filler).
-2. HOOK DELIVERS: the title, hook text and first beat promise something, and the beats really deliver it
+2. HOOK DELIVERS: the hook text and beat 0 must be visibly true in beat 0's clip (what "clip shows" says) -
+   a hook the first clip does not show = score 6 at most (viewers swipe in the first 2 s). The title, hook text
+   and first beat promise something, and the beats really deliver it
    (e.g. "3 tips" -> three real, concrete tips; "GTA 5 vs 6" -> real differences). The TITLE must describe
    the WHOLE video: a countdown of three different details needs a title about all three, not about one of them
    (title about one point of a list = score 6 at most).

@@ -35,6 +35,8 @@ CANDIDATES = 8
 GAP_AFTER_NARRATION = 0.35   # breath between the narrator's setup and the game line
 GAME_DUCK = 0.12             # game audio volume under the narrator
 MAX_TOTAL = 40.0             # seconds incl. CTA (QA bound for "moments" is 62)
+TEASER_MAX = 3.2             # cold open: the last moment's punchline plays first (Dec 21: 40-45 % swiped in
+                             # the first seconds on a static face + generic "NO FILTER" caption)
 
 _PROFANITY = re.compile(r"\b(fuck\w*|shit\w*|bitch\w*|cunt\w*|motherfuck\w*|asshole\w*|dick\w*)\b", re.I)
 
@@ -49,9 +51,10 @@ Pick exactly {n} moments. Strong first, the funniest / most savage line LAST.
 
 Write:
 - "lines": one narrator line per picked moment, in your order.
-  * Line 1 = a hook that makes people stay + the setup of moment 1, max 20 words. The hook is a bold, concrete
-    claim about the whole video, e.g. "GTA 6 characters have zero filter. Like when..." / "Nobody in GTA 6 is
-    normal. Listen to this guy..." (write your own, don't copy).
+  * The video OPENS with a 2-3 s teaser: the punchline of the LAST moment plays first (cold open), then your
+    lines start. So Line 1 must NOT open with a generic claim ("GTA 6 characters have no filter"): start the
+    story right away, max 18 words, e.g. "Okay, how did it get to that? It started with this cop..." /
+    "That line needs context. First, this guy at the bar..." (write your own, don't copy).
   * Lines 2+: max 14 words, a natural transition ("Then", "And", "But it gets worse", "Even crazier") + the setup.
   * Sound like a friend showing you clips: contractions, plain words, no "Number 1", no "In GTA 5...".
   * NEVER say or paraphrase the punchline or the answer - the game says it. Stop right before it
@@ -61,7 +64,8 @@ Write:
   reveal a punchline. Name the CONCRETE situation of the best moment (who + where/what), e.g. "This GTA 6 Cop Did
   Not Expect That Answer" - NOT a generic "GTA 6 characters have no filter" line.
   These titles were already used, do NOT reuse or paraphrase them: {recent_titles}
-- "hook_text": 2-4 words on screen during the first second (e.g. "ZERO FILTER").
+- "hook_text": 3-6 words on screen over the teaser: the CONCRETE situation of the last moment with tension,
+  e.g. "SHE ASKED THE WRONG COP" / "HE TIPPED NOBODY". Never generic ("ZERO FILTER", "NO CHILL", "UNHINGED").
 - "description": 1-2 sentences + one question for the comments. No hashtags.
 Return JSON: {{"order": [ids], "lines": ["..."], "title": "...", "hook_text": "...", "description": "..."}}
 {feedback}"""
@@ -74,7 +78,8 @@ ON-SCREEN HOOK: {hook_text}
 {beats}
 
 Score 1-10 (7 = good enough to publish). Check:
-1. Line 1 hooks in the first 2 seconds with a concrete claim; nobody swipes.
+1. The video opens with the last moment's punchline as a 2-3 s teaser under ON-SCREEN HOOK. The hook text is
+   concrete (who/what), not generic; Line 1 then starts the story at once so nobody swipes.
 2. No narrator line gives away its punchline (the game must deliver it).
 3. Each narrator line fits its moment (screen + dialogue) and invents nothing.
 4. Sounds like a human talking (contractions, flow, transitions). Robotic or listy = max 6.
@@ -349,6 +354,22 @@ def punch_end(m: dict[str, Any]) -> float:
     return dur
 
 
+def punch_window(m: dict[str, Any]) -> tuple[float, float] | None:
+    """Clip times (start, end) of the punchline words, or None when the harvest timings cannot find them."""
+    words = m.get("words") or []
+    toks = [re.sub(r"[^a-z0-9]", "", w.lower()) for w in str(m.get("punchline") or "").split()]
+    toks = [t_ for t_ in toks if t_]
+    if not words or not toks:
+        return None
+    norm = [re.sub(r"[^a-z0-9]", "", str(w.get("w", "")).lower()) for w in words]
+    head = toks[:min(3, len(toks))]
+    for i in range(len(norm) - len(head), -1, -1):
+        if norm[i:i + len(head)] == head:
+            end_i = min(len(words) - 1, i + len(toks) - 1)
+            return float(words[i]["s"]), float(words[end_i]["e"])
+    return None
+
+
 def _concat_videos(parts: list[str], out: str, list_path: str) -> None:
     with open(list_path, "w", encoding="utf-8") as fh:
         for p in parts:
@@ -429,6 +450,25 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
 
     parts_v, parts_a, segments, subs = [], [], [], []
     t = 0.0
+    t_name, t_m = picked[-1]
+    win = punch_window(t_m)
+    if win and win[1] - win[0] <= TEASER_MAX - 0.4:
+        t_start = max(0.0, win[0] - 0.25)
+        t_len = _frames(min(TEASER_MAX, win[1] + 0.45 - t_start))
+        pv, pa = os.path.join(temp_dir, f"{run_id}_teaser.mp4"), os.path.join(temp_dir, f"{run_id}_teaser.wav")
+        render_segment(os.path.join(MOMENTS_DIR, t_name), t_start, 0.0, t_len, moment_sub_crop(t_m), None, 0.0, pv, pa)
+        parts_v.append(pv)
+        parts_a.append(pa)
+        segments.append({"index": 0, "clip_name": t_name, "duration": t_len, "start_time": 0.0, "end_time": t_len,
+                         "visual_summary": "cold open: punchline teaser", "narration": "", "is_cta": False,
+                         "teaser": True})
+        timed = [{"start": float(w["s"]) - t_start, "end": float(w["e"]) - t_start,
+                  "word": mask_profanity(w["w"].strip())}
+                 for w in t_m.get("words") or [] if t_start <= float(w["s"]) < t_start + t_len - 0.1]
+        if timed:
+            subs.append({"start_time": timed[0]["start"], "end_time": t_len, "narration": "", "timed_words": timed})
+        t = t_len
+        print(f"   [Momenty] studeny start: pointa '{t_m.get('punchline')}' ({t_len:.1f} s)", flush=True)
     for i, ((name, m), line, (n_wav, n_dur)) in enumerate(zip(picked, lines, tts)):
         src = os.path.join(MOMENTS_DIR, name)
         lead = n_dur + GAP_AFTER_NARRATION
@@ -441,7 +481,7 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
         parts_v.append(pv)
         parts_a.append(pa)
         game_t0 = t + freeze + (speech_s - start)
-        segments.append({"index": i, "clip_name": name, "duration": length, "start_time": t, "end_time": t + length,
+        segments.append({"index": len(segments), "clip_name": name, "duration": length, "start_time": t, "end_time": t + length,
                          "visual_summary": m.get("visual") or m.get("setup") or "", "narration": line,
                          "game_lines": m.get("lines") or [], "is_cta": False})
         subs.append({"start_time": t, "end_time": t + n_dur + 0.1, "narration": line})
