@@ -33,6 +33,20 @@ def live_views(ids: list) -> dict:
     return out
 
 
+def engaged_share(ids: list) -> dict:
+    """video_id -> engagedViews / views in % (Analytics lags ~2 days; baseline Dec 2026: 47-64 %, goal 70+)."""
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    import datetime
+    creds = Credentials.from_authorized_user_file(os.path.join(BASE_DIR, "token_analytics.json"))
+    ya = build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)
+    end = datetime.date.today().isoformat()
+    start = (datetime.date.today() - datetime.timedelta(days=60)).isoformat()
+    r = ya.reports().query(ids="channel==MINE", startDate=start, endDate=end, metrics="views,engagedViews",
+                           dimensions="video", filters="video==" + ",".join(ids)).execute()
+    return {row[0]: 100.0 * row[2] / row[1] for row in r.get("rows", []) if row[1]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--last", type=int, default=10)
@@ -51,6 +65,11 @@ def main() -> int:
     except Exception as e:  # token problems must not hide the rest
         print(f"⚠️ views nelze nacist: {type(e).__name__}")
         views = {}
+    try:
+        eng = engaged_share([v.get("video_id") for v, _, _ in rows if v.get("video_id")])
+    except Exception as e:
+        print(f"⚠️ engaged views nelze nacist: {type(e).__name__}")
+        eng = {}
     low = 0
     for v, reused, n in rows:
         age_h = (time.time() - float(v.get("time") or 0)) / 3600
@@ -61,9 +80,12 @@ def main() -> int:
             low += 1
         if n and reused * 2 >= n:
             flags.append("OPAKOVANI")
-        print(f"{age_h:5.0f} h | {str(vc):>5} views | klipy {reused}/{n} uz pouzite | "
+        e = eng.get(v.get("video_id"))
+        e_txt = f"{e:3.0f} %" if e is not None else "  ? "
+        print(f"{age_h:5.0f} h | {str(vc):>5} views | nepreskocilo {e_txt} | klipy {reused}/{n} uz pouzite | "
               f"{v.get('length_variant', '?'):7} | {v.get('music') or '-':20} | {v.get('title')}"
               + (f"  <-- {', '.join(flags)}" if flags else ""))
+    print("(nepreskocilo = engagedViews/views z Analytics, ~2 dny zpozdeni; zaklad 55-60 %, cil 70 %+)")
     if low >= 2:
         print(f"❗ {low} videi starsich 24 h ma pod {REACH_MIN} zhlednuti: YouTube je skoro neukazuje.")
     return 0
