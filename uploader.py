@@ -109,7 +109,11 @@ def upload_short(video_path: str, title: str, description: str = None, privacy: 
             "title": full_title[:100],
             "description": full_desc,
             "tags": tags,
-            "categoryId": "20"
+            "categoryId": "20",
+            # English narration for an English audience (US 40 %, GB/CA/AU next): tells YouTube which
+            # viewers to test the Short on; was unset until 2026-12-21.
+            "defaultLanguage": "en",
+            "defaultAudioLanguage": "en",
         },
         "status": status_dict
     }
