@@ -128,24 +128,56 @@ def fetch_audio(vid: str) -> Path | None:
 HARVEST_WHISPER = "small.en"   # noisy game audio: base.en misheard too much; harvest runs once per source
 
 
-def transcribe(vid: str, audio: Path) -> list[dict[str, Any]]:
+CHUNK_SEC = 1200  # Whisper decodes a whole file into RAM: 6.8 h = 3.5 GB on a 4 GB LXC (Dec 21) -> 20 min chunks
+
+
+def audio_duration(audio: Path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(audio)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def transcribe(vid: str, audio: Path, upto: float | None = None) -> list[dict[str, Any]]:
     """Lines rebuilt from WORD timestamps: Whisper segments over music/ambience sometimes span minutes
-    (one 'line' of 493 s), and no_speech_prob was high on real NPC shouts, so neither is trusted."""
+    (one 'line' of 493 s), and no_speech_prob was high on real NPC shouts, so neither is trusted.
+    Only the first `upto` seconds are transcribed (the rest is never harvested: spoilers), in CHUNK_SEC pieces."""
     cache = SRC_DIR / f"{vid}.{HARVEST_WHISPER}.words.json"
+    words = None
     if cache.exists():
-        words = json.loads(cache.read_text(encoding="utf-8"))
-    else:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if isinstance(data, list):  # old format = whole video
+            words = data
+        elif upto is not None and float(data.get("upto") or 0) >= upto:
+            words = data["words"]
+    if words is None:
         from faster_whisper import WhisperModel
         import whisper_engine  # noqa: F401  (PyAV patch)
-        print(f"  📝 Prepisuji {audio.name} (Whisper {HARVEST_WHISPER}, lokalne)...", flush=True)
+        total = audio_duration(audio)
+        end = min(total, upto) if upto else total
+        print(f"  📝 Prepisuji {audio.name} do {end / 60:.0f} min z {total / 60:.0f} (Whisper {HARVEST_WHISPER}, "
+              f"po {CHUNK_SEC // 60} min, lokalne)...", flush=True)
         t0 = time.time()
         model = WhisperModel(HARVEST_WHISPER, device="cpu", compute_type="int8")
-        segs, info = model.transcribe(str(audio), word_timestamps=True, language="en", beam_size=1,
-                                      vad_filter=True, condition_on_previous_text=False)
-        words = [{"s": round(w.start, 2), "e": round(w.end, 2), "w": w.word, "p": round(float(w.probability), 2)}
-                 for sg in segs for w in (sg.words or []) if w.word.strip()]
-        cache.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
-        print(f"  -> {len(words)} slov za {time.time() - t0:.0f} s (audio {info.duration / 60:.0f} min)", flush=True)
+        words = []
+        chunk = SRC_DIR / f"{vid}.chunk.wav"
+        start = 0.0
+        while start < end:
+            length = min(CHUNK_SEC, end - start)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i",
+                            str(audio), "-ac", "1", "-ar", "16000", str(chunk)], check=True)
+            segs, _ = model.transcribe(str(chunk), word_timestamps=True, language="en", beam_size=1,
+                                       vad_filter=True, condition_on_previous_text=False)
+            words += [{"s": round(w.start + start, 2), "e": round(w.end + start, 2), "w": w.word,
+                       "p": round(float(w.probability), 2)}
+                      for sg in segs for w in (sg.words or []) if w.word.strip()]
+            start += length
+            print(f"    ... {start / 60:.0f}/{end / 60:.0f} min", flush=True)
+        chunk.unlink(missing_ok=True)
+        cache.write_text(json.dumps({"upto": end, "words": words}, ensure_ascii=False), encoding="utf-8")
+        print(f"  -> {len(words)} slov za {time.time() - t0:.0f} s (audio {end / 60:.0f} min)", flush=True)
     lines: list[dict[str, Any]] = []
     cur: list[dict[str, Any]] = []
 
@@ -309,8 +341,9 @@ def harvest(vid: str, max_moments: int = 15, until: float = 0.7, min_score: int 
     if not audio:
         print("❌ Zvuk se nepodarilo stahnout.")
         return 0
-    segs = transcribe(vid, audio)
-    total = segs[-1]["e"] if segs else 0.0
+    total = audio_duration(audio)
+    segs = transcribe(vid, audio, upto=total * until + 30.0 if total else None)
+    total = total or (segs[-1]["e"] if segs else 0.0)
     wins = candidate_windows(segs, 30.0, total * until)
     print(f"  🗨️ {len(wins)} dialogovych oken (do {until:.0%} videa, konec = spoilery)", flush=True)
     if not wins:
