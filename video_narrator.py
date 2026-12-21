@@ -396,6 +396,9 @@ def sub_crop_filter(frac: Any) -> str:
     return f"crop=trunc(iw*{k:.4f}/2)*2:trunc(ih*{k:.4f}/2)*2:trunc(iw*{f / 2:.4f}):0,"
 
 
+RECENT_CLIP_VIDEOS = 12  # a B-roll clip may return only after this many videos
+
+
 def _preview_seconds(n_candidates: int) -> float:
     """Seconds per candidate in the silent Vision montage (keeps the montage ~40 s for any candidate count)."""
     if n_candidates > 22:
@@ -410,10 +413,18 @@ def _order_by_freshness(
     clip_recency: dict[str, int],
     keywords: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Order clips: most relevant to the topic first (if keywords), then never-seen, then oldest-used."""
+    """Order clips: clips seen in the last RECENT_CLIP_VIDEOS videos go last (Dec 2026: police topics reused
+    10 of 11 clips -> near-duplicate videos, reach dropped to ~0); then most relevant, then never-seen/oldest."""
     shuffled = list(pool)
     random.shuffle(shuffled)
-    return sorted(shuffled, key=lambda c: (-_clip_relevance(c, keywords), clip_recency.get(c["clip_name"], 0)))
+    newest = max(clip_recency.values(), default=0)
+    cutoff = newest - RECENT_CLIP_VIDEOS
+
+    def key(c: dict[str, Any]) -> tuple:
+        rec = clip_recency.get(c["clip_name"], 0)
+        return (rec > cutoff and rec > 0, -_clip_relevance(c, keywords), rec)
+
+    return sorted(shuffled, key=key)
 
 
 def select_clip_sequence(
