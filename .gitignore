@@ -63,3 +63,7 @@ CLAUDE.md
 
 # Historie kanalu (tituly, video ID) - jen lokalne
 history.json
+
+# first_comment.py state: our video ids (would link the repo to the channel)
+comments_state.json
+comments_state.json.tmp
