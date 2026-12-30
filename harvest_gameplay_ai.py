@@ -119,6 +119,10 @@ def crop_to_broll(src: str, at: float, duration: float, out: Path) -> bool:
 # --------------------------------------------------------------------------- main pipeline
 
 def get_info(url: str) -> dict | None:
+    if Path(url).is_file():  # own recording of the channel owner (no licence question)
+        r = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url], timeout=60)
+        stem = re.sub(r"[^A-Za-z0-9_-]", "", Path(url).stem)[:12] or "rec"
+        return {"id": f"own{stem}", "title": Path(url).name, "duration": float(r.stdout.strip() or 0)}
     res = _run(["yt-dlp", "--dump-json", "--no-playlist", url], timeout=180)
     if res.returncode != 0:
         print(f"Chyba yt-dlp (info): {res.stderr[-400:]}")
@@ -127,6 +131,8 @@ def get_info(url: str) -> dict | None:
 
 
 def download_full(url: str, out_base: Path) -> Path | None:
+    if Path(url).is_file():
+        return Path(url).resolve()  # never deleted: harvest() forces keep_source for local files
     print("    ⬇️ Stahuji cele video (jen obraz, max 1080p)...")
     res = subprocess.run([
         "yt-dlp", "--no-playlist", "--ffmpeg-location", FFMPEG_BIN,
@@ -141,6 +147,11 @@ def download_full(url: str, out_base: Path) -> Path | None:
 
 def download_audio(url: str, out_base: Path) -> Path | None:
     """Audio only (small, ~60 MB/h) for the action score; failure is fine (motion-only score)."""
+    if Path(url).is_file():  # a temp copy: the caller deletes it afterwards
+        out = Path(str(out_base) + ".m4a")
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", url, "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k",
+                            str(out)])
+        return out if r.returncode == 0 and out.exists() else None
     res = subprocess.run(["yt-dlp", "--no-playlist", "-q", "--no-warnings", "-f", "bestaudio[abr<=160]/bestaudio",
                           "-o", str(out_base) + ".%(ext)s", "--force-overwrites", url])
     files = sorted(TEMP_DIR.glob(out_base.name + ".*"), key=lambda p: p.stat().st_size, reverse=True)
@@ -192,6 +203,8 @@ def harvest_gameplay(url: str, num_clips: int = 25, clip_duration: float = 4.5, 
           + (f" | jen kategorie: {', '.join(want)}" if want else ""))
     print("=" * 65)
 
+    if Path(url).is_file():
+        mode, keep_source = "full", True  # own recording: read in place, never delete it
     info = get_info(url)
     if not info:
         return

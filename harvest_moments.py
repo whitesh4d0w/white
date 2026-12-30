@@ -113,8 +113,31 @@ def save_index(idx: dict[str, Any]) -> None:
 
 # ----------------------------------------------------------------------------- 1 + 2: audio, transcript
 
+# Own recordings of the channel owner (owner has playable GTA 6 since Dec 2026): --file PATH registers them here,
+# id "own_<name>"; no licence question, everything below works on the local file instead of YouTube.
+LOCAL_FILES: dict[str, Path] = {}
+OWN_BASIS = "own recording by the channel owner"
+
+
+def register_local(path: str) -> str:
+    p = Path(path).resolve()
+    if not p.is_file():
+        raise SystemExit(f"Soubor neexistuje: {p}")
+    vid = "own_" + (re.sub(r"[^A-Za-z0-9_-]", "", p.stem)[:24] or "rec")
+    LOCAL_FILES[vid] = p
+    ALLOWED_SOURCES.setdefault(vid, OWN_BASIS)
+    return vid
+
+
 def fetch_audio(vid: str) -> Path | None:
     SRC_DIR.mkdir(parents=True, exist_ok=True)
+    if vid in LOCAL_FILES:
+        out = SRC_DIR / f"{vid}.m4a"
+        if not out.exists():
+            print(f"  🎧 Vytahuji zvuk z {LOCAL_FILES[vid].name}...", flush=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(LOCAL_FILES[vid]), "-vn", "-ac", "1",
+                            "-c:a", "aac", "-b:a", "96k", str(out)], check=False)
+        return out if out.exists() and out.stat().st_size > 1000 else None
     have = sorted(p for p in SRC_DIR.glob(f"{vid}.*") if p.suffix in (".m4a", ".webm", ".opus", ".mp3"))
     if have:
         return have[0]
@@ -262,13 +285,16 @@ def download_moment(vid: str, s: float, e: float, out: Path, work: Path) -> bool
     for p in work.glob(f"{out.stem}_raw*"):
         p.unlink()
     a, b = max(0.0, s - 2.0), e + 2.0  # yt-dlp cuts on keyframes: take more, trim exactly below
-    res = _run(["yt-dlp", "--no-playlist", "-q", "--no-warnings", "--ffmpeg-location", FFMPEG_BIN,
-                "--download-sections", f"*{a:.2f}-{b:.2f}", "-f", WITH_AUDIO,
-                "--merge-output-format", "mp4", "-o", str(raw), "--force-overwrites",
-                f"https://www.youtube.com/watch?v={vid}"], timeout=600)
-    if res.returncode != 0 or not raw.exists():
-        print(f"    ⚠️ stazeni useku selhalo: {(res.stderr or '')[-200:]}", flush=True)
-        return False
+    if vid in LOCAL_FILES:  # own recording: cut straight from the file
+        raw, a = LOCAL_FILES[vid], 0.0
+    else:
+        res = _run(["yt-dlp", "--no-playlist", "-q", "--no-warnings", "--ffmpeg-location", FFMPEG_BIN,
+                    "--download-sections", f"*{a:.2f}-{b:.2f}", "-f", WITH_AUDIO,
+                    "--merge-output-format", "mp4", "-o", str(raw), "--force-overwrites",
+                    f"https://www.youtube.com/watch?v={vid}"], timeout=600)
+        if res.returncode != 0 or not raw.exists():
+            print(f"    ⚠️ stazeni useku selhalo: {(res.stderr or '')[-200:]}", flush=True)
+            return False
     # the section file starts at (about) `a`; find its real start from the container
     off = s - a
     res = _run([FFMPEG_BIN, "-y", "-nostdin", "-ss", f"{off:.2f}", "-i", str(raw), "-t", f"{e - s:.2f}",
@@ -276,10 +302,11 @@ def download_moment(vid: str, s: float, e: float, out: Path, work: Path) -> bool
                        "crop=1080:1920,fps=30",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "160k", "-ar", "44100", str(out)], timeout=600)
-    try:
-        raw.unlink()
-    except OSError:
-        pass
+    if vid not in LOCAL_FILES:
+        try:
+            raw.unlink()
+        except OSError:
+            pass
     if res.returncode != 0 or not out.exists() or out.stat().st_size < 100000:
         return False
     kinds = _run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(out)]).stdout
@@ -430,13 +457,16 @@ def harvest(vid: str, max_moments: int = 15, until: float = 0.7, min_score: int 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--id", required=True, help="YouTube id of an approved source")
+    ap.add_argument("--id", help="YouTube id of an approved source")
+    ap.add_argument("--file", help="own recording (local video file with game audio)")
     ap.add_argument("--max", type=int, default=15)
     ap.add_argument("--until", type=float, default=0.7, help="ignore the end of the video (spoilers)")
     ap.add_argument("--min-score", type=int, default=7)
     ap.add_argument("--dry", action="store_true", help="only transcribe + rate, download nothing")
     a = ap.parse_args()
-    harvest(a.id, a.max, a.until, a.min_score, a.dry)
+    if not (a.id or a.file):
+        ap.error("--id nebo --file")
+    harvest(register_local(a.file) if a.file else a.id, a.max, a.until, a.min_score, a.dry)
     return 0
 
 
