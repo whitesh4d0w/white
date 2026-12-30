@@ -134,15 +134,19 @@ def download_full(url: str, out_base: Path) -> Path | None:
     if Path(url).is_file():
         return Path(url).resolve()  # never deleted: harvest() forces keep_source for local files
     print("    ⬇️ Stahuji cele video (jen obraz, max 1080p)...")
-    res = subprocess.run([
-        "yt-dlp", "--no-playlist", "--ffmpeg-location", FFMPEG_BIN,
-        "-f", VIDEO_FORMAT,
-        "-o", str(out_base) + ".%(ext)s", "--force-overwrites", url,
-    ])
-    files = sorted(TEMP_DIR.glob(out_base.name + ".*"), key=lambda p: p.stat().st_size, reverse=True)
-    if res.returncode != 0 or not files:
-        return None
-    return files[0]
+    # Direct streams sometimes die with HTTP 403 (Dec 30, 2026; yt-dlp two months old) -> second try over HLS.
+    for fmt in (VIDEO_FORMAT, "bestvideo[height<=1080][protocol^=m3u8][vcodec^=avc1]/bestvideo[height<=1080][protocol^=m3u8]"):
+        res = subprocess.run([
+            "yt-dlp", "--no-playlist", "--ffmpeg-location", FFMPEG_BIN,
+            "-f", fmt,
+            "-o", str(out_base) + ".%(ext)s", "--force-overwrites", url,
+        ])
+        files = sorted(TEMP_DIR.glob(out_base.name + ".*"), key=lambda p: p.stat().st_size, reverse=True)
+        if res.returncode == 0 and files:
+            return files[0]
+        for p in files:  # a dead .part of several GB would stay in temp/
+            p.unlink(missing_ok=True)
+    return None
 
 
 def download_audio(url: str, out_base: Path) -> Path | None:
