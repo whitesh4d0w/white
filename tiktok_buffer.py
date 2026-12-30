@@ -131,8 +131,8 @@ def get_tiktok_channel_id(channel_filter: str = None) -> str:
     return tiktok_channels[0]["id"]
 
 
-def _curl(args: list, timeout: int = 120) -> tuple:
-    res = subprocess.run(["curl", "-s", "--max-time", str(timeout), "-A", "Mozilla/5.0", *args],
+def _curl(args: list, timeout: int = 120, agent: str = "Mozilla/5.0") -> tuple:
+    res = subprocess.run(["curl", "-s", "--max-time", str(timeout), "-A", agent, *args],
                          capture_output=True, text=True)
     return res.returncode, res.stdout.strip()
 
@@ -170,6 +170,22 @@ def _tmpfiles(video_p: Path) -> str:
     return ""
 
 
+def _filebin(video_p: Path) -> str:
+    # filebin.net: browsers / bots get an HTML page, but curl gets a 302 to a presigned storage URL (15 min,
+    # video/mp4 for any user agent) - that URL goes to Buffer. Random bin name, files expire after 6 days.
+    import secrets
+    url = f"https://filebin.net/gta{secrets.token_hex(8)}/{video_p.name}"
+    # A browser user agent gets the HTML page instead of the 302, so filebin is called as plain curl.
+    rc, _ = _curl(["-X", "POST", "--data-binary", f"@{video_p}", "-H", "Content-Type: video/mp4", "-o", "/dev/null",
+                   "-w", "%{http_code}", url], agent="curl/8")
+    rc2, head = _curl(["-I", url], timeout=30, agent="curl/8")
+    loc = next((ln.split(" ", 1)[1].strip() for ln in head.splitlines() if ln.lower().startswith("location:")), "")
+    if rc == 0 and rc2 == 0 and loc.startswith("https://"):
+        return loc
+    print(f"  ⚠️ filebin nevratil odkaz (curl {rc}/{rc2})")
+    return ""
+
+
 def _x0(video_p: Path) -> str:
     rc, out = _curl(["-F", f"file=@{video_p}", "https://x0.at"])
     if rc == 0 and out.startswith("http"):
@@ -178,10 +194,11 @@ def _x0(video_p: Path) -> str:
     return ""
 
 
-# Order by what Buffer can actually read (Dec 2026): uguu.se is gone (no DNS for the domain since ~Dec 19),
-# Buffer cannot read tmpfiles links, x0.at is often down or returns 413.
-HOSTS = [("litter.catbox", "Litterbox (72h)", _litterbox), ("files.catbox", "Catbox", _catbox),
-         ("tmpfiles", "tmpfiles.org", _tmpfiles), ("x0.at", "x0.at", _x0)]
+# Order by what Buffer can actually read (Dec 30, 2026): uguu.se is gone (no DNS), tmpfiles /dl/ links now
+# redirect to an HTML page, Catbox stores 0-byte files and Litterbox returns HTTP 500 for full-size videos,
+# x0.at returns 413, 0x0.st closed uploads, temp.sh 500. filebin's presigned link works with any client.
+HOSTS = [("filebin", "filebin.net", _filebin), ("litter.catbox", "Litterbox (72h)", _litterbox),
+         ("files.catbox", "Catbox", _catbox), ("x0.at", "x0.at", _x0)]
 
 
 def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:

@@ -67,3 +67,6 @@ history.json
 # first_comment.py state: our video ids (would link the repo to the channel)
 comments_state.json
 comments_state.json.tmp
+
+# 3-day review notes name videos (would link the repo to the channel)
+ops/review_log.md
