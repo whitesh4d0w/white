@@ -8,6 +8,13 @@ BOT=/root/gta6_shorts_bot
 export PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
 export HOME=/root
 mkdir -p "$BOT/ops/agent/state"
+# Long-lived login for unattended runs (`claude setup-token`, valid ~1 year): the token sits in a root-only file
+# outside the repo and is never printed. Without it the normal sign-in is used (it expired on 2026-12-30).
+TOKEN_FILE=/root/.config/claude-oauth-token
+if [ -s "$TOKEN_FILE" ]; then
+  CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+  export CLAUDE_CODE_OAUTH_TOKEN
+fi
 LOG="$BOT/ops/agent/state/agent-$(date +%F).log"
 cd "$BOT" || exit 1
 
