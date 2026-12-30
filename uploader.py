@@ -55,7 +55,7 @@ def parse_schedule_time(time_str: str) -> str:
     sched_utc = sched_local - timedelta(hours=1)
     return sched_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def upload_short(video_path: str, title: str, description: str = None, privacy: str = "public", schedule: str = None, delete_after: bool = True, category: str = None, music: str = None):
+def upload_short(video_path: str, title: str, description: str = None, privacy: str = "public", schedule: str = None, delete_after: bool = True, category: str = None, music: str = None, used_clips: list = None):
     if not os.path.exists(video_path):
         print(f"Chyba: Video {video_path} neexistuje.")
         return None
@@ -84,6 +84,14 @@ def upload_short(video_path: str, title: str, description: str = None, privacy: 
         "Licensed under Creative Commons: By Attribution 4.0 License\n"
         "http://creativecommons.org/licenses/by/4.0/"
     )
+    try:
+        from footage_credits import description_credit  # CC BY gameplay: naming the author is a licence condition
+        credit = description_credit(used_clips)
+    except Exception as e:
+        print(f"⚠️ Kredity zaberu se nepodarilo sestavit: {e}")
+        credit = ""
+    if credit:
+        full_desc += "\n\n" + credit
 
     status_dict = {"selfDeclaredMadeForKids": False}
     publish_at = parse_schedule_time(schedule) if schedule else None

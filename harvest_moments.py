@@ -47,6 +47,9 @@ ALLOWED_SOURCES = {
     "tvKUBDtWpYo": "NoAnnoyingCommentary (owner-approved)",
     "HBs5bWSq66Y": "TheGamingRevolution (owner-approved)",
 }
+# Creative Commons sources verified and credited through footage_credits.py --add (credit goes to the description).
+import footage_credits  # noqa: E402
+ALLOWED_SOURCES.update({k: f"{v['channel']} (CC BY)" for k, v in footage_credits.load().items()})
 PRE_PAD = 6.0      # seconds of picture before the first line: room for the narrator's setup sentence
 POST_PAD = 1.2     # after the last line (reaction face / beat)
 WIN_MIN, WIN_MAX = 3.0, 16.0

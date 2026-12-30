@@ -1291,6 +1291,15 @@ def _publish_from_queue(history: list, schedule, privacy: str, reserve: bool = F
     return _publish_prepared(q_path, meta, history, schedule, privacy, source=label)
 
 
+def _footage_caption(used_clips) -> str:
+    """Short CC BY gameplay credit for the TikTok caption ('' without CC footage); never breaks a post."""
+    try:
+        from footage_credits import caption_credit
+        return caption_credit(used_clips)
+    except Exception:
+        return ""
+
+
 def _publish_prepared(q_path: str, meta: dict, history: list, schedule, privacy: str, source: str) -> str:
     """Upload a finished video with its metadata (queue sidecar format) and record it. -> "published" / "upload_failed"."""
     import video_queue
@@ -1298,7 +1307,7 @@ def _publish_prepared(q_path: str, meta: dict, history: list, schedule, privacy:
     qa = dict(meta.get("qa") or {})
     vid_url = upload_short(q_path, title=q_title, description=meta.get("description", ""), privacy=privacy,
                            schedule=schedule, delete_after=False, category=meta.get("category", "city"),
-                           music=meta.get("music"))
+                           music=meta.get("music"), used_clips=meta.get("used_clips"))
     if not vid_url:
         _report(dry_run=False, ok=False, slot=schedule, title=q_title,
                 reasons=[f"YouTube upload ({source}) nevratil URL"], metrics=qa)
@@ -1315,7 +1324,8 @@ def _publish_prepared(q_path: str, meta: dict, history: list, schedule, privacy:
     if os.getenv("BUFFER_API_KEY"):
         try:
             from tiktok_buffer import post_video_to_buffer_queue
-            post_video_to_buffer_queue(q_path, caption=f"{q_title} #GTA6 #Gaming #Shorts #Viral", channel_filter="GTA")
+            post_video_to_buffer_queue(q_path, caption=f"{q_title} #GTA6 #Gaming #Shorts #Viral" + _footage_caption(meta.get("used_clips")),
+                                       channel_filter="GTA")
         except Exception as e:
             print(f"⚠️ Varování: Upload na TikTok přes Buffer selhal: {e}")
     video_queue.remove(q_path)
@@ -1711,7 +1721,8 @@ def _run_cycle_locked(
     # 4. Upload & Uložení do historie
     if not skip_upload:
         print("\n[4/5] Nahrávám na YouTube (100% bezpečné pro monetizaci)...")
-        vid_url = upload_short(out_path, title=title, description=description, privacy=privacy, schedule=schedule, delete_after=False, category=category, music=LAST_MUSIC_NAME)
+        vid_url = upload_short(out_path, title=title, description=description, privacy=privacy, schedule=schedule, delete_after=False, category=category, music=LAST_MUSIC_NAME,
+                               used_clips=used_clips)
         if vid_url:
             save_to_history(
                 title, script, category=category, used_clips=used_clips, mode=chosen_mode,
@@ -1735,7 +1746,7 @@ def _run_cycle_locked(
                 from tiktok_buffer import post_video_to_buffer_queue
                 print("\n[5/5] Přidávám video do Buffer fronty pro TikTok...")
                 caption = f"{title} #GTA6 #Gaming #Shorts #Viral"
-                post_video_to_buffer_queue(out_path, caption=caption, channel_filter="GTA")
+                post_video_to_buffer_queue(out_path, caption=caption + _footage_caption(used_clips), channel_filter="GTA")
             except Exception as e:
                 print(f"⚠️ Varování: Upload na TikTok přes Buffer selhal: {e}")
 
