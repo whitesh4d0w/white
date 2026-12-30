@@ -122,11 +122,14 @@ def trim_black_bars(path: str | Path, max_px: int = 200) -> int:
     if r.returncode != 0 or len(r.stdout) < 1920 * 270:
         return 0
     a = np.frombuffer(r.stdout, np.uint8)
-    rows = a[:len(a) // (1920 * 270) * 1920 * 270].reshape(-1, 1920, 270).max(axis=(0, 2))
+    f = a[:len(a) // (1920 * 270) * 1920 * 270].reshape(-1, 1920, 270)
+    # A bar is one flat black; the dark sky or road of a night scene also stays under 32 but has texture.
+    hi, lo = f.max(axis=(0, 2)).astype(int), f.min(axis=(0, 2)).astype(int)
+    flat = (hi < 32) & (hi - lo <= 6)
     top = bot = 0
-    while top < max_px and rows[top] < 32:
+    while top < max_px and flat[top]:
         top += 1
-    while bot < max_px and rows[1919 - bot] < 32:
+    while bot < max_px and flat[1919 - bot]:
         bot += 1
     top, bot = (top if top > 3 else 0), (bot if bot > 3 else 0)
     if not (top or bot) or top >= max_px or bot >= max_px:  # nothing, or a dark scene rather than a bar
