@@ -1029,7 +1029,7 @@ def render_breakdown_video(target_clip_name: str, audio_path: str, ass_path: str
 
 def _build_header_title(category: str) -> str:
     if category == "moments":
-        return "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | REAL GAME DIALOGUE"
+        return "{\\c&H0000F5FF&}GTA 6{\\c&H00FFFFFF&} | NO FILTER"
     clean_cat = (category or "city").replace("_", " ").upper()
     return f"{{\\c&H0000F5FF&}}GTA 6{{\\c&H00FFFFFF&}} | {clean_cat}"
 
@@ -1372,6 +1372,20 @@ def run_cycle(
         if status not in ("published", "upload_failed"):
             history = load_history()
             status = _publish_from_queue(history, schedule, privacy, reserve=True) or status
+            if status not in ("published", "upload_failed") and results[-1]["status"] == "billing":
+                # Only the paced DAILY limit stopped it and no reserve is left: one more attempt may use the
+                # rest of the month's budget (owner: no empty slots; the 300 Kc month cap still holds).
+                import gemini_client
+                st = gemini_client.budget_state()
+                if st["spent_czk"] < st["budget_czk"] - 3.0:
+                    print(f"💰 Bez rezervy: posledni pokus smi prekrocit denni limit (mesic {st['spent_czk']:.0f}"
+                          f"/{st['budget_czk']:.0f} Kc).")
+                    gemini_client.SLOT_OVERRIDE["on"] = True
+                    try:
+                        results.append(_attempt_cycle(schedule, privacy, mode, "short"))
+                    finally:
+                        gemini_client.SLOT_OVERRIDE["on"] = False
+                    status = results[-1]["status"]
             if status not in ("published", "upload_failed"):
                 cands = [r for r in results if r.get("candidate") and not r["meta"]["qa"].get("hard_fail")]
                 if cands:

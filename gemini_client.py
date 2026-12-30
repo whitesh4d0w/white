@@ -125,8 +125,16 @@ def budget_state(today: date | None = None) -> dict[str, Any]:
             "today_czk": round(today_spent, 2)}
 
 
+# Set by auto_bot for the last-chance attempt of a live slot (no reserve video left): the daily pacing may be
+# exceeded, the monthly budget may not. 2026-12-25 19:00 stayed empty because only the DAILY limit was hit.
+SLOT_OVERRIDE = {"on": False}
+
+
 def paid_allowed() -> bool:
-    return budget_state()["ratio"] < 1.0
+    st = budget_state()
+    if SLOT_OVERRIDE["on"]:
+        return st["spent_czk"] < st["budget_czk"]
+    return st["ratio"] < 1.0
 
 
 def _maybe_warn(state: dict[str, Any]) -> None:

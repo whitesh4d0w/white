@@ -35,8 +35,10 @@ CANDIDATES = 8
 GAP_AFTER_NARRATION = 0.35   # breath between the narrator's setup and the game line
 GAME_DUCK = 0.12             # game audio volume under the narrator
 MAX_TOTAL = 40.0             # seconds incl. CTA (QA bound for "moments" is 62)
-TEASER_MAX = 3.2             # cold open: the last moment's punchline plays first (Dec 21: 40-45 % swiped in
-                             # the first seconds on a static face + generic "NO FILTER" caption)
+TEASER_MAX = 3.2             # cold open length when COLD_OPEN is on
+# Cold open (last punchline first + "How did we get there?") was live 2026-12-21..30: engaged share of moments
+# fell from a median ~57 % (Dec 3-18, 51-64 %) to ~43 % (28-50 %, 7 videos) -> off. Code kept for later tests.
+COLD_OPEN = False
 
 _PROFANITY = re.compile(r"\b(fuck\w*|shit\w*|bitch\w*|cunt\w*|motherfuck\w*|asshole\w*|dick\w*)\b", re.I)
 
@@ -51,10 +53,9 @@ Pick exactly {n} moments. Strong first, the funniest / most savage line LAST.
 
 Write:
 - "lines": one narrator line per picked moment, in your order.
-  * The video OPENS with a 2-3 s teaser: the punchline of the LAST moment plays first (cold open), then your
-    lines start. So Line 1 must NOT open with a generic claim ("GTA 6 characters have no filter"): start the
-    story right away, max 18 words, e.g. "Okay, how did it get to that? It started with this cop..." /
-    "That line needs context. First, this guy at the bar..." (write your own, don't copy).
+  * Line 1 = a hook that makes people stay + the setup of moment 1, max 20 words. The hook is a bold, concrete
+    claim about the whole video, e.g. "GTA 6 characters have zero filter. Like when..." / "Nobody in GTA 6 is
+    normal. Listen to this guy..." (write your own, don't copy). Never open with "How did we get there?".
   * Lines 2+: max 14 words, a natural transition ("Then", "And", "But it gets worse", "Even crazier") + the setup.
   * Sound like a friend showing you clips: contractions, plain words, no "Number 1", no "In GTA 5...".
   * NEVER say or paraphrase the punchline or the answer - the game says it. Stop right before it
@@ -64,8 +65,7 @@ Write:
   reveal a punchline. Name the CONCRETE situation of the best moment (who + where/what), e.g. "This GTA 6 Cop Did
   Not Expect That Answer" - NOT a generic "GTA 6 characters have no filter" line.
   These titles were already used, do NOT reuse or paraphrase them: {recent_titles}
-- "hook_text": 3-6 words on screen over the teaser: the CONCRETE situation of the last moment with tension,
-  e.g. "SHE ASKED THE WRONG COP" / "HE TIPPED NOBODY". Never generic ("ZERO FILTER", "NO CHILL", "UNHINGED").
+- "hook_text": 2-4 words on screen during the first second (e.g. "ZERO FILTER").
 - "description": 1-2 sentences + one question for the comments. No hashtags.
 Return JSON: {{"order": [ids], "lines": ["..."], "title": "...", "hook_text": "...", "description": "..."}}
 {feedback}"""
@@ -78,8 +78,7 @@ ON-SCREEN HOOK: {hook_text}
 {beats}
 
 Score 1-10 (7 = good enough to publish). Check:
-1. The video opens with the last moment's punchline as a 2-3 s teaser under ON-SCREEN HOOK. The hook text is
-   concrete (who/what), not generic; Line 1 then starts the story at once so nobody swipes.
+1. Line 1 hooks in the first 2 seconds with a concrete claim; nobody swipes.
 2. No narrator line gives away its punchline (the game must deliver it).
 3. Each narrator line fits its moment (screen + dialogue) and invents nothing.
 4. Sounds like a human talking (contractions, flow, transitions). Robotic or listy = max 6.
@@ -511,7 +510,7 @@ def create_moments_video(broll_dir: str, temp_dir: str, history: list[dict] | No
     parts_v, parts_a, segments, subs = [], [], [], []
     t = 0.0
     t_name, t_m = picked[-1]
-    win = teaser_window(t_m, TEASER_MAX - 0.4)
+    win = teaser_window(t_m, TEASER_MAX - 0.4) if COLD_OPEN else None
     if win:
         t_start = max(0.0, win[0] - 0.25)
         t_len = _frames(min(TEASER_MAX, win[1] + 0.45 - t_start))
