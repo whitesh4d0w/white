@@ -83,7 +83,9 @@ Score 1-10 (7 = good enough to publish). Check:
 3. Each narrator line fits its moment (screen + dialogue) and invents nothing.
 4. Sounds like a human talking (contractions, flow, transitions). Robotic or listy = max 6.
 5. The game lines are actually funny / savage / surprising and the best one comes last.
-6. The title covers the whole video and does not spoil a punchline.
+6. The title is true and does not spoil a punchline. It should name ONE concrete moment (who + where/what): that is
+   wanted, so never lower the score because the title leaves the other moment out and never ask for a broader or
+   generic title ("NPCs are unhinged", "no filter", "zero chill").
 Return JSON: {{"score": <int>, "problems": ["<concrete fix>", ...]}}"""
 
 
@@ -436,7 +438,7 @@ def _concat_videos(parts: list[str], out: str, list_path: str) -> None:
 DEFAULT_MOMENT_SUB_CROP = 0.16  # story walkthroughs always have burned-in dialogue subtitles
 
 
-def moment_sub_crop(m: dict[str, Any]) -> float:
+def _measured_sub_crop(m: dict[str, Any]) -> float:
     """sub_crop of a moment. The detector sometimes misses the subtitles (moment_gi5sORTrvjI_5224: None, but
     "You're f***ing out!" visible in the Dec 10 test render), and every moment is spoken dialogue from a
     walkthrough with subtitles on -> fall back to the largest crop measured on the same source, else 0.16."""
@@ -445,6 +447,13 @@ def moment_sub_crop(m: dict[str, Any]) -> float:
     same = [float(v["sub_crop"]) for v in load_index().values()
             if v.get("source") == m.get("source") and v.get("sub_crop")]
     return max(same) if same else DEFAULT_MOMENT_SUB_CROP
+
+
+MIN_MOMENT_SUB_CROP = 0.18  # the harvest measures ONE subtitle line; the game stacks a second one above it
+
+
+def moment_sub_crop(m: dict[str, Any]) -> float:
+    return max(_measured_sub_crop(m), MIN_MOMENT_SUB_CROP)
 
 
 def _cta_clip(broll_dir: str) -> tuple[str, Any]:
