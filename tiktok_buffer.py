@@ -160,30 +160,25 @@ def _catbox(video_p: Path) -> str:
     return ""
 
 
-def _tmpfiles(video_p: Path) -> str:
-    rc, out = _curl(["-F", f"file=@{video_p}", "https://tmpfiles.org/api/v1/upload"])
-    if rc == 0 and out.startswith("{"):
-        data = json.loads(out)
-        if data.get("status") == "success":
-            return data["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
-    print(f"  ⚠️ Tmpfiles nevratil odkaz (curl {rc}): {out[:160]}")
-    return ""
+def _tmpfile_link(video_p: Path) -> str:
+    # Temporary (about a week). The MIME type must be given, otherwise it serves application/octet-stream.
+    rc, out = _curl(["-F", f"file=@{video_p};type=video/mp4", "https://tmpfile.link/api/upload"])
+    try:
+        return str(json.loads(out).get("downloadLink") or "")
+    except ValueError:
+        print(f"  ⚠️ tmpfile.link nevratil odkaz (curl {rc}): {out[:160]}")
+        return ""
 
 
-def _filebin(video_p: Path) -> str:
-    # filebin.net: browsers / bots get an HTML page, but curl gets a 302 to a presigned storage URL (15 min,
-    # video/mp4 for any user agent) - that URL goes to Buffer. Random bin name, files expire after 6 days.
-    import secrets
-    url = f"https://filebin.net/gta{secrets.token_hex(8)}/{video_p.name}"
-    # A browser user agent gets the HTML page instead of the 302, so filebin is called as plain curl.
-    rc, _ = _curl(["-X", "POST", "--data-binary", f"@{video_p}", "-H", "Content-Type: video/mp4", "-o", "/dev/null",
-                   "-w", "%{http_code}", url], agent="curl/8")
-    rc2, head = _curl(["-I", url], timeout=30, agent="curl/8")
-    loc = next((ln.split(" ", 1)[1].strip() for ln in head.splitlines() if ln.lower().startswith("location:")), "")
-    if rc == 0 and rc2 == 0 and loc.startswith("https://"):
-        return loc
-    print(f"  ⚠️ filebin nevratil odkaz (curl {rc}/{rc2})")
-    return ""
+def _pomf_lain(video_p: Path) -> str:
+    # Correct HEAD / GET, but it refuses node-fetch and axios clients, so only the second choice.
+    rc, out = _curl(["-F", f"files[]=@{video_p};type=video/mp4", "https://pomf.lain.la/upload.php"],
+                    agent="curl/8")  # 403 for a bare browser user agent
+    try:
+        return str(json.loads(out)["files"][0]["url"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        print(f"  ⚠️ pomf.lain.la nevratil odkaz (curl {rc}): {out[:160]}")
+        return ""
 
 
 def _x0(video_p: Path) -> str:
@@ -194,11 +189,24 @@ def _x0(video_p: Path) -> str:
     return ""
 
 
-# Order by what Buffer can actually read (Dec 30, 2026): uguu.se is gone (no DNS), tmpfiles /dl/ links now
-# redirect to an HTML page, Catbox stores 0-byte files and Litterbox returns HTTP 500 for full-size videos,
-# x0.at returns 413, 0x0.st closed uploads, temp.sh 500. filebin's presigned link works with any client.
-HOSTS = [("filebin", "filebin.net", _filebin), ("litter.catbox", "Litterbox (72h)", _litterbox),
-         ("files.catbox", "Catbox", _catbox), ("x0.at", "x0.at", _x0)]
+# Buffer asks for the headers (HEAD) before it takes a link. Dec 30, 2026: filebin's presigned link answers HEAD
+# with 403, Catbox says length 0, tmpfiles.org links redirect to an HTML page, Litterbox returns HTTP 500 for
+# full-size videos since ~Dec 27, uguu.se is gone, x0.at 413/503, envs.sh takes 2 MB at most.
+HOSTS = [("tmpfile.link", "tmpfile.link", _tmpfile_link), ("lain.la", "pomf.lain.la", _pomf_lain),
+         ("litter.catbox", "Litterbox (72h)", _litterbox), ("files.catbox", "Catbox", _catbox), ("x0.at", "x0.at", _x0)]
+_DEAD: set = set()  # hosts that failed in this run: not tried (and waited for) again after a Buffer rejection
+
+
+def link_ok(url: str, size: int) -> str:
+    """'' when HEAD shows a video of the full size, else what is wrong with the link."""
+    rc, head = _curl(["-IL", url], timeout=30)
+    last = head.replace("\r", "").strip().split("\n\n")[-1].lower()
+    fields = dict(ln.split(":", 1) for ln in last.splitlines()[1:] if ":" in ln)
+    status = last.splitlines()[0].split()[1] if rc == 0 and len(last.split()) > 1 else "?"
+    ctype, length = fields.get("content-type", "").strip(), fields.get("content-length", "").strip()
+    if status == "200" and ctype.startswith("video/") and length == str(size):
+        return ""
+    return f"HEAD {status}, typ {ctype or '-'}, delka {length or '-'} z {size}"
 
 
 def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
@@ -209,7 +217,7 @@ def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
         raise FileNotFoundError(f"Video neexistuje: {video_p}")
     print(f"📦 Nahrávám video ({video_p.stat().st_size / (1024 * 1024):.1f} MB) pro veřejný odkaz pro Buffer...")
     for n, (key, name, fn) in enumerate(HOSTS, 1):
-        if key in skip:
+        if key in skip or key in _DEAD:
             continue
         print(f"  [{n}/{len(HOSTS)}] Zkouším {name}...")
         try:
@@ -218,8 +226,12 @@ def upload_temp_video(video_path: Path, skip: tuple = ()) -> str:
             print(f"  ⚠️ {name} selhalo: {e}")
             url = ""
         if url:
-            print(f"  -> {name} úspěch: {url}")
-            return url
+            bad = link_ok(url, video_p.stat().st_size)
+            if not bad:
+                print(f"  -> {name} úspěch: {url}")
+                return url
+            print(f"  ⚠️ {name}: odkaz by Buffer neprecetl ({bad})")
+        _DEAD.add(key)
     raise RuntimeError(f"Všichni {len(HOSTS)} hostingoví poskytovatelé pro Buffer selhali!")
 
 
@@ -272,7 +284,7 @@ def post_video_to_buffer_queue(video_path: str, caption: str, channel_filter: st
         # Jen u nečitelného odkazu (post nevznikl) zkusíme jiný hosting
         host = next((k for k, _, _ in HOSTS if k in video_url), None)
         if host and host not in rejected and "could not be read" in create_post.get("message", ""):
-            print(f"  ⚠️ Buffer nepřečetl odkaz z {host}, zkouším další hosting...")
+            print(f"  ⚠️ Buffer nepřečetl odkaz z {host} ({create_post.get('message', '')[:200]}), zkouším další hosting...")
             rejected.append(host)
             continue
         break
