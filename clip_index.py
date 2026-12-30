@@ -111,6 +111,40 @@ def subtitle_top(path: str | Path) -> float | None:
     return min(tops) if tops else None
 
 
+def trim_black_bars(path: str | Path, max_px: int = 200) -> int:
+    """Cut thin black rows off the top/bottom of a finished 1080x1920 clip and zoom it back (in place, local).
+    A row counts as bar only when its brightest pixel stays dark for the whole clip. Returns the rows removed.
+    Dec 30, 2026: one CC BY source had a 28 px bar under the picture, too thin for the letterbox filter."""
+    import numpy as np
+    path = Path(path)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", "fps=2,scale=270:1920,format=gray",
+                        "-f", "rawvideo", "-"], capture_output=True)
+    if r.returncode != 0 or len(r.stdout) < 1920 * 270:
+        return 0
+    a = np.frombuffer(r.stdout, np.uint8)
+    rows = a[:len(a) // (1920 * 270) * 1920 * 270].reshape(-1, 1920, 270).max(axis=(0, 2))
+    top = bot = 0
+    while top < max_px and rows[top] < 32:
+        top += 1
+    while bot < max_px and rows[1919 - bot] < 32:
+        bot += 1
+    top, bot = (top if top > 3 else 0), (bot if bot > 3 else 0)
+    if not (top or bot) or top >= max_px or bot >= max_px:  # nothing, or a dark scene rather than a bar
+        return 0
+    h = (1920 - top - bot - 2) // 2 * 2
+    w = int(h * 9 / 16) // 2 * 2
+    tmp = path.with_name("tmp_" + path.name)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-vf",
+                        f"crop={w}:{h}:{(1080 - w) // 2}:{top},scale=1080:1920:flags=lanczos,setsar=1",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-an", str(tmp)],
+                       capture_output=True)
+    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 50000:
+        tmp.unlink(missing_ok=True)
+        return 0
+    os.replace(tmp, path)
+    return top + bot
+
+
 def subtitle_crop_for(path: str | Path) -> float | None:
     """Bottom crop that removes the subtitles, or None when they cannot be found / sit too high."""
     top = subtitle_top(path)

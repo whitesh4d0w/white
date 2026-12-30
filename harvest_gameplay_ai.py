@@ -36,7 +36,7 @@ for d in [DOWNLOADS_DIR, BROLL_DIR, TEMP_DIR]:
 FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE_BIN = shutil.which("ffprobe") or "ffprobe"
 
-from clip_index import TagStats, tag_frames, update_index
+from clip_index import TagStats, tag_frames, trim_black_bars, update_index
 import action_score
 
 MIN_FREE_GB_FOR_FULL = 12.0
@@ -113,7 +113,10 @@ def crop_to_broll(src: str, at: float, duration: float, out: Path) -> bool:
     res = _run([FFMPEG_BIN, "-y", "-nostdin", "-ss", f"{at:.2f}", "-i", src, "-t", f"{duration:.2f}", "-an",
                 "-vf", "crop=w=ih*(9/16):h=ih:x=(iw-ow)/2:y=0,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)], timeout=300)
-    return res.returncode == 0 and out.exists() and out.stat().st_size > 50000
+    ok = res.returncode == 0 and out.exists() and out.stat().st_size > 50000
+    if ok:
+        trim_black_bars(out)  # thin bars under the picture (the letterbox filter only sees big ones)
+    return ok
 
 
 # --------------------------------------------------------------------------- main pipeline
